@@ -1,0 +1,22 @@
+[package]
+name = "cc-remote-clip"
+version = "0.1.0"
+edition = "2024"
+description = "Paste images from a Mac into Claude Code running over SSH in Ghostty"
+repository = "https://github.com/Reid00/cc-remote-clip"
+readme = "README.md"
+# Distributed from tagged Git sources and GitHub Releases, not crates.io.
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+rustix = { version = "1.1", features = ["event", "process", "pty", "stdio", "termios"] }
+rustix-openpty = "0.2"
+signal-hook = "0.3"
+tempfile = "3.27"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSPasteboard", "NSBitmapImageRep", "NSImageRep"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData", "NSDictionary", "NSString", "NSURL", "NSUserDefaults"] }

@@ -1,0 +1,58 @@
+name: macOS release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - name: Check out tagged sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify version and install Rust targets
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$GITHUB_REF_NAME" == "v$version" ]]
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
+      - name: Check source and installer
+        run: |
+          set -euo pipefail
+          cargo +stable fmt --check
+          cargo +stable clippy --locked --all-targets -- -D warnings
+          cargo +stable test --locked
+          python3 -I tests/installer.py
+      - name: Build both architectures and checksum assets
+        run: |
+          set -euo pipefail
+          mkdir dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo +stable build --locked --release --target "$target"
+            install -m 755 "target/$target/release/cc-remote-clip" "dist/cc-remote-clip-$target"
+            lipo -verify_arch "$(case "$target" in aarch64-*) echo arm64;; *) echo x86_64;; esac)" "dist/cc-remote-clip-$target"
+          done
+          cp scripts/install.sh dist/install.sh
+          cd dist
+          shasum -a 256 cc-remote-clip-* install.sh > SHA256SUMS
+          shasum -a 256 -c SHA256SUMS
+      - name: Publish immutable versioned assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "cc-remote-clip $GITHUB_REF_NAME" --generate-notes \
+            dist/cc-remote-clip-aarch64-apple-darwin dist/cc-remote-clip-x86_64-apple-darwin \
+            dist/SHA256SUMS dist/install.sh
