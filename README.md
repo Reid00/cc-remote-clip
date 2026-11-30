@@ -6,7 +6,13 @@
 
 ## 安装
 
-**Cargo（从 GitHub 编译）**：在 Mac 的任意目录执行，不需要先 `git clone`。安装或升级到固定版本 `v0.2.1`：
+**Cargo（crates.io）**：`0.2.2` 发布后，可在 Mac 上直接安装最新发布版：
+
+```sh
+cargo install --locked --registry crates-io cc-remote-clip
+```
+
+**Cargo（从 GitHub 编译）**：也可以指定 Git 标签，不需要先 `git clone`。例如，安装固定版本 `v0.2.1`：
 
 ```sh
 cargo install --locked --git https://github.com/Reid00/cc-remote-clip.git --tag v0.2.1 --force cc-remote-clip
@@ -24,7 +30,7 @@ cargo install --locked --git https://github.com/Reid00/cc-remote-clip.git --bran
 curl --proto '=https' --tlsv1.2 -fsSL https://github.com/Reid00/cc-remote-clip/releases/latest/download/install.sh | sh
 ```
 
-两种方式二选一，安装后用 `cc-remote-clip --version` 确认版本。Cargo 从指定的 Git 标签或分支构建（本项目未发布到 crates.io）；curl 安装的是最新正式 Release，不会自动跟随 `main`。
+任选一种方式，安装后用 `cc-remote-clip --version` 确认版本。只有 `--branch main` 安装的是开发版；crates.io 和 curl 安装的都是发布版。
 
 ## 使用
 

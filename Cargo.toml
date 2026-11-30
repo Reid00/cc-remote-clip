@@ -1,12 +1,12 @@
 [package]
 name = "cc-remote-clip"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
+license = "Apache-2.0"
 description = "Paste Mac clipboard images into Claude Code over ordinary interactive SSH"
 repository = "https://github.com/Reid00/cc-remote-clip"
 readme = "README.md"
-# Distributed from tagged Git sources and GitHub Releases, not crates.io.
-publish = false
+publish = ["crates-io"]
 
 [dependencies]
 anyhow = "1"
