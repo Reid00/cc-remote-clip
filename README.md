@@ -6,10 +6,16 @@
 
 ## 安装
 
-**Cargo（当前源码为 0.2.1）**：在项目目录中运行：
+**Cargo（从 GitHub 编译）**：在 Mac 的任意目录执行，不需要先 `git clone`。安装或升级到固定版本 `v0.2.1`：
 
 ```sh
-cargo install --locked --path . --force
+cargo install --locked --git https://github.com/Reid00/cc-remote-clip.git --tag v0.2.1 --force cc-remote-clip
+```
+
+如果想试用**最新合并到 `main` 的代码**，而不是固定版本，改用：
+
+```sh
+cargo install --locked --git https://github.com/Reid00/cc-remote-clip.git --branch main --force cc-remote-clip
 ```
 
 **curl（已发布版本）**：从 [GitHub Releases](https://github.com/Reid00/cc-remote-clip/releases) 下载适合 Apple Silicon 或 Intel Mac 的二进制，校验 SHA-256 后安装到 `~/.local/bin`，无需 sudo 或 Cargo：
@@ -18,7 +24,7 @@ cargo install --locked --path . --force
 curl --proto '=https' --tlsv1.2 -fsSL https://github.com/Reid00/cc-remote-clip/releases/latest/download/install.sh | sh
 ```
 
-用 `cc-remote-clip --version` 确认实际版本。**源码版本不等于最新 Release**：如果安装后显示 `0.1.x`，它不包含下文的普通 SSH 接入方式；需要 Ghostty 的 `+ssh` 修复时，请使用 `0.2.1` 源码或包含该修复的 Release。本项目未发布到 crates.io。
+两种方式二选一，安装后用 `cc-remote-clip --version` 确认版本。Cargo 从指定的 Git 标签或分支构建（本项目未发布到 crates.io）；curl 安装的是最新正式 Release，不会自动跟随 `main`。
 
 ## 使用
 
