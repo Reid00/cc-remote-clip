@@ -3,6 +3,12 @@ name: macOS release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to build and publish (e.g. v0.2.1)
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -15,16 +21,21 @@ jobs:
       contents: write
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
+      - name: Validate release tag
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
       - name: Check out tagged sources
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
       - name: Verify version and install Rust targets
         run: |
           set -euo pipefail
           version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$GITHUB_REF_NAME" == "v$version" ]]
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$RELEASE_TAG" == "v$version" ]]
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
       - name: Check source and installer
@@ -41,7 +52,11 @@ jobs:
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo +stable build --locked --release --target "$target"
             install -m 755 "target/$target/release/cc-remote-clip" "dist/cc-remote-clip-$target"
-            lipo -verify_arch "$(case "$target" in aarch64-*) echo arm64;; *) echo x86_64;; esac)" "dist/cc-remote-clip-$target"
+            case "$target" in
+              aarch64-apple-darwin) arch=arm64 ;;
+              x86_64-apple-darwin) arch=x86_64 ;;
+            esac
+            lipo "dist/cc-remote-clip-$target" -verify_arch "$arch"
           done
           cp scripts/install.sh dist/install.sh
           cd dist
@@ -52,7 +67,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "cc-remote-clip $GITHUB_REF_NAME" --generate-notes \
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "cc-remote-clip $RELEASE_TAG" --generate-notes \
             dist/cc-remote-clip-aarch64-apple-darwin dist/cc-remote-clip-x86_64-apple-darwin \
             dist/SHA256SUMS dist/install.sh
