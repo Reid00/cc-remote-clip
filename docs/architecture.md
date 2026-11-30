@@ -1,37 +1,43 @@
-# 架构：绑定 SSH 登录，而不是某个终端应用
+# Architecture: binding image paste to an SSH login
 
-## 部署与初始化
+English · [简体中文](architecture.zh-CN.md) · [Project home](../README.md)
 
-Mac 上只需一个二进制。`serve` 在本用户的 `~/.local/share/cc-remote-clip/` 下持有启动锁和就绪锁，并在首次启动时为交互 zsh、bash、fish 安装 shell 接入。本机不开放 TCP 端口；远端不运行本工具，也不用装 X11、`xclip` 或其他剪贴板适配器。只有内核就绪锁确实被持有时，包装层才启用；单纯存在一个旧文件不是服务在线。进程退出会自动释放锁。`/tmp` 只用于短路径的 SSH 会话 socket，新登录可重建目录；清理这些短期文件不影响服务发现。服务不监听全局按键，也不轮询剪贴板。
+## Local setup
 
-**shell 接入 ≠ 替换 SSH。** shell 启动时定义的 `ssh` 函数保留所有参数边界，调用本机二进制的内部入口 `ssh-wrapper`；`scp`、`sftp` 和显式 `/usr/bin/ssh` 不经过这个函数。接入不需要 Ghostty 的 `GHOSTTY_SURFACE_ID`、AppleScript、菜单快捷键或终端模拟器设置。新 shell 才会加载；已运行的程序或已连接的 SSH 不会被接管。
+Only the Mac needs the binary. On first start, `serve` installs the integration for interactive zsh, bash, and fish shells. It holds startup and readiness locks in `~/.local/share/cc-remote-clip/`. The wrapper activates only while the service holds the readiness lock; a stale file does not count, and the kernel releases the lock when the process exits. The short-lived SSH session sockets live separately under `/tmp` so their paths stay short. A new login can recreate that directory without affecting service discovery.
 
-### Ghostty 内置 `+ssh` 的交接
+The service does not open a TCP port, listen for global keystrokes, or poll the clipboard. The remote host needs neither this tool nor X11, `xclip`, or another clipboard adapter.
 
-启用 `ssh-env` 或 `ssh-terminfo` 的 Ghostty 会自行定义 `ssh`；例如 fish 的集成在第一次 `fish_prompt` 时才定义，晚于 `conf.d`。因此 shell hook 的环境标记不能独自证明接入。仅在这种 Ghostty 交互 shell 且原本解析到系统 OpenSSH 时，启动脚本将本工具的 `ghostty-bin` 加入该 shell 的 `PATH`。Ghostty 保留自己的函数、选项、环境传递和 terminfo 流程，`+ssh` 的外部后端解析到用户私有的 `ghostty-bin/ssh`。该入口检查调用来自 Ghostty 的进程，且为交互登录，随后才进入同一个 `ssh-wrapper`；非交互命令或其他进程调用后端仍原样执行 `/usr/bin/ssh`。普通终端不添加这个目录，用户自定义的 `ssh` 文件、别名和函数不会被本工具强行替换。`tests/ghostty_ssh.py` 专门使用已安装的 Ghostty 和 fish 首提示符来验证这个环节。
+**The shell integration does not replace OpenSSH.** On startup, the shell defines an `ssh` function that passes each argument unchanged to the binary's internal `ssh-wrapper` command. `scp`, `sftp`, and an explicit `/usr/bin/ssh` bypass the function. No Ghostty `GHOSTTY_SURFACE_ID`, AppleScript, menu shortcut, or terminal setting is required. Only new shells load the integration; it does not take over running programs or existing SSH sessions.
 
-## 一次登录与粘贴
+### Ghostty's built-in `+ssh`
 
-1. **分类。** 如果标准输入输出不是终端、服务不在、参数不是普通交互登录，或者 `ssh -G` 展开的配置明确选择了远端命令、非 PTY、后台或自定义共享连接，包装层 `exec /usr/bin/ssh`，原样传参，不读取剪贴板。对符合条件的登录，`ssh -G` 只用于计算配置，不会发起认证；用户自定义的 `Match exec` 仍可能被 OpenSSH 执行。
-2. **建立会话。** 创建只属于此次登录的随机 `0700` 目录和控制 socket；用原参数启动系统 `ssh`，为此次连接添加 `-M -S <私有socket> -o ControlPersist=no`，不添加远端命令。内侧 PTY 成为 `ssh` 的控制终端，密码和主机密钥确认提示由 OpenSSH 自己处理。外侧是实际终端；中继照常转发输入、屏幕输出与窗口尺寸变化。关闭本次登录即释放本机临时目录。两个终端登录同一台主机仍是两条独立连接。
-3. **识别真实粘贴键。** 只处理从这次会话的终端送入的 `Ctrl+V`（包括已支持的扩展键盘编码）。处于 bracketed paste 范围的正文原样透传，不会因正文中含 `0x16` 而触发读图。包装层事先握有实际启动的 SSH 子进程 PID 和私有 socket 路径；按键时核对终端模式、前台进程组、子进程的 TTY、socket 所有者和 `ssh -O check` 返回的主进程 PID。无法验证或还在登录提示时，透传按键，不读取本机图片。
-4. **取图并上传。** 使用原生 macOS `NSPasteboard` 按需读图：截图/位图转 PNG，Finder 文件 URL 读取图片文件。读图期间剪贴板变化取消操作；上限 32 MiB、4000 万像素。复核原会话后，辅助 `ssh -T -S ...` 仅能在已认证连接中打开 exec 通道，找不到主连接时不会重新解析主机并另外登录。远端 `sh`、`mktemp`、`cat`、`wc` 等生成并校验 `/tmp/cc-clip.XXXXXXXXXX/image.png`；不在命令行或终端输入框里包含图片数据。
-5. **送回正确的输入框。** 只有 SSH 成功、返回的是允许的临时路径、原 PTY 仍在、前台仍是同一 SSH 且 socket 没被替换，才把路径用 bracketed paste 包裹后投递到**原 PTY**。用户仍在远端手工启动 `claude`，由 Claude 打开这个路径并显示 `[Image #1]`。中继不观察 Claude 的屏幕，也不替用户按回车；“收到路径”不表示消息已发送。后续按键保持顺序。
+With `ssh-env` or `ssh-terminfo` enabled, Ghostty defines its own `ssh` function. In fish, for example, that happens at the first `fish_prompt`, after `conf.d` has run. The shell hook's environment marker alone therefore cannot tell whether Ghostty will use the wrapper.
 
-## 隐私、失败与边界
+In these interactive Ghostty shells, if `ssh` would otherwise resolve to system OpenSSH, the startup script adds a private `ghostty-bin` directory to that shell's `PATH`. Ghostty keeps its function, options, environment forwarding, and terminfo setup; its `+ssh` command finds `ghostty-bin/ssh` as the external backend. The backend uses the same `ssh-wrapper` only for interactive logins invoked by Ghostty. For other callers or noninteractive commands it runs `/usr/bin/ssh` unchanged. Ordinary terminals do not add this directory, and the tool does not replace a user's custom `ssh` executable, alias, or function. `tests/ghostty_ssh.py` checks this handoff using an installed Ghostty and the first fish prompt.
 
-- 图片落到目标机私有临时文件（文件 `0600`，目录 `0700`）。通常约 120 秒后清理，远端强杀或崩溃可能残留；不删除 Claude 的历史。只在你信任的主机上使用。传输超时（30 秒）、目标变化、通道不足时不插入路径，辅助客户端失败不会有意关闭交互登录。
-- 原生远端命令、端口转发专用请求及自定义 SSH 复用设置有自己的语义，优先保留，不偷偷改写。如果只想绕过包装，可直接执行 `/usr/bin/ssh`。服务关闭后新登录完全透传；活动会话停止提供图片粘贴而不必退出 SSH。
-- 本机只能验证本机发起的 SSH 连接，不能识别远端再套一层 SSH 或容器，也不能让未向程序发送 `Ctrl+V` 的终端产生这个键。使用 `ssh -J jump final` 直达最终目标，而不是先登录跳板再手工登录最终主机。
-- `serve` 不意味着自动开机启动。升级时仅迁移可识别的旧接入；不修改用户手写的 Ghostty 配置。`uninstall-hooks` 提供可逆操作，`doctor [主机别名]` 检查本机就绪锁、shell 接入标记、会话 socket 数和可选的 SSH 有效配置，不读图或连接远端。
+## From login to paste
 
-## 源码地图
+1. **Decide whether to wrap the login.** If stdin or stdout is not a terminal, the service is unavailable, or the arguments do not request an ordinary interactive login, the wrapper runs `exec /usr/bin/ssh` with the original arguments and does not read the clipboard. It does the same if `ssh -G` reports a remote command, no PTY, backgrounding, or custom connection sharing. `ssh -G` evaluates the configuration without authenticating, though OpenSSH can still execute a user-defined `Match exec` rule.
+2. **Give the login its own connection.** The wrapper creates a random `0700` directory and a private control socket. It starts the system `ssh` with the original arguments plus `-M -S <private-socket> -o ControlPersist=no`, without adding a remote command. SSH has its own controlling pseudo-terminal (PTY), so OpenSSH handles password and host-key prompts. The relay forwards input, output, and window-size changes between that PTY and the user's terminal. Closing the login releases the local temporary directory. Two terminals logged in to the same host still have separate connections.
+3. **Recognize a paste in that terminal.** Only a `Ctrl+V` keystroke from this session, including supported extended keyboard encodings, can trigger an image read. Data inside a bracketed paste passes through unchanged, even if it contains `0x16`. The wrapper knows the SSH child PID and its socket. At keypress it checks the terminal mode, foreground process group, child's TTY, socket ownership, and master PID reported by `ssh -O check`. If it cannot verify the session or login is still in progress, it forwards the key without reading the clipboard.
+4. **Read and upload the image.** macOS `NSPasteboard` supplies the image on demand: screenshots and bitmaps are converted to PNG; for a Finder file URL, the tool reads the image file. It cancels if the clipboard changes during the read. Images are limited to 32 MiB and 40 megapixels. After rechecking the session, a helper `ssh -T -S ...` opens an exec channel on the authenticated connection. If the master is gone, the helper does not resolve the host and log in again. On the remote host, `sh`, `mktemp`, `cat`, and `wc` create and verify `/tmp/cc-clip.XXXXXXXXXX/image.png`. The image bytes never appear in a command line or terminal prompt.
+5. **Paste the path into the original PTY.** The relay first checks that the transfer succeeded, the returned path matches the expected temporary path, the PTY still exists, the same SSH process is in the foreground, and the socket has not been replaced. Only then does it send the path as a bracketed paste. The user starts `claude` on the remote host; Claude Code opens the file and displays `[Image #1]`. The relay does not watch the screen or press Enter. Receiving a path does not send a message, and subsequent keystrokes stay in order.
 
-| 位置 | 职责 |
+## Privacy, failures, and limits
+
+- The remote temporary file is private (`0600`, in a `0700` directory) and normally removed after about 120 seconds. A crash or forced termination can leave it behind; cleanup does not delete Claude history. Use trusted hosts only. If the transfer times out (30 seconds), the target changes, or no second channel is available, no path is pasted. Failure of the helper does not deliberately close the interactive login.
+- Remote commands, forwarding-only connections, and custom SSH multiplexing retain their native behavior. Use `/usr/bin/ssh` to bypass the wrapper explicitly. Stopping the service leaves new logins untouched; existing sessions lose image paste but do not need to disconnect.
+- The Mac can verify only the SSH connection it started, not an SSH login or container entered later on the remote host. Use `ssh -J jump final` to reach the intended target rather than logging in twice. The tool cannot intercept `Ctrl+V` if the terminal does not send it to the application.
+- `serve` does not configure automatic startup at boot. Upgrades migrate only recognized integration files, not custom Ghostty configuration. `uninstall-hooks` removes the shell integration. `doctor [host-alias]` checks the local readiness lock, shell integration, session socket count, and optionally the effective SSH configuration, without reading the clipboard or connecting to the host.
+
+## Source map
+
+| Location | Responsibility |
 | --- | --- |
-| [`src/setup.rs`](../src/setup.rs)、[`shell/`](../shell/) | 安装/回滚交互 shell 接入，安全迁移旧版文件。 |
-| [`src/main.rs`](../src/main.rs)、[`src/wrapper.rs`](../src/wrapper.rs) | 保留原始 `argv` 的内部入口、选取适用登录、原生回退、绑定独立 socket 和 OpenSSH 子进程。 |
-| [`src/session.rs`](../src/session.rs)、[`src/input.rs`](../src/input.rs) | PTY、信号与窗口、原键识别和 bracketed paste。 |
-| [`src/relay.rs`](../src/relay.rs)、[`src/clipboard.rs`](../src/clipboard.rs) | 核对目标、读取图片、复核并投递到同一次登录。 |
-| [`src/service.rs`](../src/service.rs) | 服务存活探测、已认证 mux 校验、SSH 辅助通道上传。 |
-| [`tests/loopback.py`](../tests/loopback.py) | 通过隔离的真实 OpenSSH 服务与 Claude UI，检验合成按键、附件归属、不自动提交、临时文件清理。它不替代用户在特定终端按实体键的验收。 |
+| [`src/setup.rs`](../src/setup.rs), [`shell/`](../shell/) | Install and roll back the shell integration; migrate recognized files from older versions. |
+| [`src/main.rs`](../src/main.rs), [`src/wrapper.rs`](../src/wrapper.rs) | Preserve `argv`, select eligible logins, fall back to native SSH, and bind the private socket to the OpenSSH child. |
+| [`src/session.rs`](../src/session.rs), [`src/input.rs`](../src/input.rs) | Handle the PTY, signals, window resizing, key recognition, and bracketed paste. |
+| [`src/relay.rs`](../src/relay.rs), [`src/clipboard.rs`](../src/clipboard.rs) | Verify the target, read the clipboard, then recheck and deliver to the same session. |
+| [`src/service.rs`](../src/service.rs) | Check service readiness, verify the authenticated master connection, and upload over a second SSH channel. |
+| [`tests/loopback.py`](../tests/loopback.py) | Exercise synthetic keystrokes against an isolated OpenSSH server and the Claude UI. Check that the attachment reaches the intended session, the message is not sent, and the temporary file is removed. This does not replace testing a physical keypress in a particular terminal. |

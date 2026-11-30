@@ -1,30 +1,32 @@
-# 发布 macOS 版本
+# Releasing a macOS version
 
-推送一个新的稳定版本标签即可发布：GitHub Actions 先测试并创建含 macOS 二进制的 GitHub Release，成功后再把同一提交发布到 crates.io。不需要在本地再运行 `cargo publish`。
+English · [简体中文](releasing.zh-CN.md) · [Project home](../README.md)
 
-## 首次配置
+Push a new stable version tag to release. GitHub Actions tests the tagged commit and creates a GitHub Release with the macOS binaries. Only after that succeeds does it publish the same commit to crates.io. You do not need to run `cargo publish` locally as well.
 
-- 在 [crates.io 的 API Tokens 页面](https://crates.io/settings/tokens)创建发布 token。首次发布需要允许创建新 crate；后续只需允许发布 `cc-remote-clip` 的新版本。
-- 在 GitHub 仓库 **Settings → Secrets and variables → Actions → New repository secret** 中将 token 保存为 `CARGO_REGISTRY_TOKEN`。不要把 token 写进仓库。工作流只在上传 crate 的步骤读取它；创建 GitHub Release 仍使用仓库自带的 `GITHUB_TOKEN`，需要 `contents: write` 权限。
+## One-time setup
 
-## 发布一个新版本
+- Create a token on the [crates.io API Tokens page](https://crates.io/settings/tokens). The first publish needs permission to create the crate; subsequent releases only need permission to publish new versions of `cc-remote-clip`.
+- In the GitHub repository, open **Settings → Secrets and variables → Actions → New repository secret** and save the token as `CARGO_REGISTRY_TOKEN`. Do not commit it. Only the crate upload step reads this secret. The GitHub Release uses the repository's built-in `GITHUB_TOKEN` with `contents: write` permission.
 
-1. 同步更新 `Cargo.toml` 和 `Cargo.lock` 中的包版本。运行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` 和 `python3 -I tests/installer.py`。交互式 SSH 回归另见[架构文档](architecture.md)。提交改动后，在干净工作区运行 `cargo publish --locked --registry crates-io --dry-run` 验证打包，不会上传。
-2. 将变更合入 `main` 后，在要发布的提交上创建并推送新标签。例如这次发布 `0.2.2`：
+## Publish a new version
+
+1. Update the package version in both `Cargo.toml` and `Cargo.lock`. Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`, and `python3 -I tests/installer.py`. See the [architecture guide](architecture.md) for the interactive SSH regression tests. Commit the changes, then run `cargo publish --locked --registry crates-io --dry-run` from a clean working tree to verify the package without uploading it.
+2. Once the changes are on `main`, create and push a new tag on the commit you intend to release. The commands below use `0.2.2` as an example; substitute a version that has not been released:
 
    ```sh
    git tag -a v0.2.2 -m 'Release v0.2.2'
    git push origin v0.2.2
    ```
 
-3. [release.yml](../.github/workflows/release.yml) 核对标签与包版本、运行测试、为 Apple Silicon 和 Intel 构建并检查架构，然后创建 GitHub Release（两个独立的 Mach-O 二进制、`SHA256SUMS` 和 `install.sh`）。只有 Release 成功后，`Publish to crates.io` 任务才检出同一提交并运行 `cargo publish --locked --registry crates-io`。触发入口是推送标签，不要提前在 Releases 页面手工创建同名 Release。
-4. 可在 **Actions → macOS release** 查看进度，也可用 `gh run list --workflow release.yml` 或 `gh run view <id> --log-failed`。发布后可以在 Mac 上用 README 中的 Cargo 或 curl 命令安装，再用 `cc-remote-clip --version` 验证；不要为了冒烟测试运行 `serve`（它会配置当前 Mac）。
+3. [The release workflow](../.github/workflows/release.yml) checks that the tag matches the package version, runs the tests, and builds and checks the architectures for Apple Silicon and Intel. It creates the GitHub Release with two separate Mach-O binaries, `SHA256SUMS`, and `install.sh`. After the Release succeeds, the **Publish to crates.io** job checks out the released commit and runs `cargo publish --locked --registry crates-io`. The tag push is the trigger: do not create a Release for that tag in the GitHub UI first.
+4. Follow progress under **Actions → macOS release**, or run `gh run list --workflow release.yml` and `gh run view <id> --log-failed`. After publication, use the Cargo or curl command in the [installation instructions](../README.md#install) on a Mac and check `cc-remote-clip --version`. Do not run `serve` as a smoke test: it configures shell integration on that Mac.
 
-## 失败重试与本地发布
+## Retries and manual publishing
 
-- **GitHub Release 成功，只有 crates.io 上传失败**：先确认该版本未发布，修复 token 等问题后，在原 Actions 运行中选择 **Re-run failed jobs**，不用重新创建 Release。已发布的 crate 版本不能覆盖，不要重用或移动已发布的标签。
-- **标签已推送，Release 尚未创建**：可修复 `main` 上的工作流，再运行 `gh workflow run release.yml --ref main -f tag=v0.2.1`（替换为目标标签）。默认只重试 GitHub Release；如果标签本身已配置 crates.io 发布且是未上传的新版本，可加 `-f publish_crates_io=true`。旧 `v0.2.1` 的清单禁止发布到 crates.io，应保留原标签。
-- **改为本地发布 crate**：在 Mac 上检出同一发布提交，确认工作区干净、该版本尚未上传且没有并发发布任务。执行 `cargo login --registry crates-io` 完成认证，然后运行 `cargo publish --locked --registry crates-io`。
-- **托管 runner 不可用时手工发布二进制**：在受信任的 macOS 构建机上检出同一标签，安装 `aarch64-apple-darwin` 和 `x86_64-apple-darwin` 两个 Rust targets，按工作流里的 build/`shasum` 步骤生成 `dist/`。检查 `lipo -archs`、校验和和原生架构 `--version` 后，执行 `gh release create <tag> dist/* --verify-tag --generate-notes`。这不会触发上述 crate 发布任务。若 Release 已存在，不要覆盖或替换已发布文件。
+- **The GitHub Release succeeded but the crate upload failed:** Check that the version is not already on crates.io. Fix the cause (for example, the token), then select **Re-run failed jobs** on the original run. There is no need to recreate the Release. A published crate version cannot be overwritten; do not reuse or move a published tag.
+- **The tag was pushed but no GitHub Release was created:** If necessary, fix the workflow on `main`, then run `gh workflow run release.yml --ref main -f tag=v0.2.1`, substituting the tag to retry. Manual runs publish only the GitHub Release by default. Add `-f publish_crates_io=true` only if the tagged manifest allows publishing and the crate version has not been uploaded. The original `v0.2.1` manifest forbids publishing to crates.io; leave that tag intact.
+- **Publish the crate locally instead:** On a Mac, check out the release commit. Make sure the working tree is clean, the version has not been uploaded, and no other publish is running. Authenticate with `cargo login --registry crates-io`, then run `cargo publish --locked --registry crates-io`.
+- **No hosted runner is available:** To publish the binaries manually, check out the tag on a trusted macOS build machine, install the `aarch64-apple-darwin` and `x86_64-apple-darwin` Rust targets, and follow the workflow's build and `shasum` steps to populate `dist/`. Check `lipo -archs`, the checksums, and `--version` on the native architecture before running `gh release create <tag> dist/* --verify-tag --generate-notes`. This does not trigger the crate upload job. If a Release already exists, do not overwrite or replace its files.
 
-SHA-256 用于检查下载完整性，不是独立签名；安装者仍需信任本仓库、版本标签和 GitHub Release。发布资产未作 Developer ID 签名或公证。
+SHA-256 checks download integrity; it is not an independent signature. Users still need to trust this repository, the version tag, and the GitHub Release. The release binaries are neither Developer ID signed nor notarized.
