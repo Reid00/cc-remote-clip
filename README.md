@@ -1,69 +1,52 @@
 # cc-remote-clip
 
-**在 Mac 上复制截图，在普通 SSH 会话里的 Claude Code 按 `Ctrl+V`。** 无需手动 `scp`，不需要改 Ghostty 配置或安装终端插件，远端也不用安装本项目。适用于把 `Ctrl+V` 发给终端程序的 macOS 终端，例如 Terminal.app、iTerm2、Ghostty 和 VS Code 的**本地集成终端**。
+在 Mac 上复制图片，在远端 Claude Code 输入框按 **Ctrl+V**。本机启动一次服务，之后照常 `ssh dev`，不用手动传文件，也不用给每台开发机安装工具。
 
-## 使用：只启动本机服务
-
-```sh
-cc-remote-clip         # 在 Mac 上启动并保持运行；等价于 cc-remote-clip serve
-```
-
-**首次启动后新开一个本地终端**，再照常操作：
-
-```sh
-ssh dev               # 这里仍然输入 ssh，不用换成工具自己的启动命令
-# 已在远端
-cd my-project
-claude
-```
-
-正常接入时，登录前会看到 `[cc-remote-clip] 本次 ssh 已接入`。如果没有看到，请在**本地而非远端**的新终端运行 `cc-remote-clip doctor dev`：服务、shell 接入和目标配置都应可用。服务启动之前已经建立的 SSH 无法补接；要退出并重新 `ssh`。
-
-复制图片（或在 Mac 用 `Control+Shift+Command+4` 截图到剪贴板），回到 Claude 输入框，按 **Control+V**。看到 `[Image #1]` 后再写问题、按回车。普通文本继续使用终端原来的粘贴方式，通常是 `Command+V`。
-
-`serve` 自动为本用户的**交互式 zsh、bash、fish** 接入 `ssh` 函数。它不替换 `/usr/bin/ssh`，不修改终端模拟器，不在新机器上部署服务，不用为每个 SSH 别名单独配置。已经打开的 shell 需要重新加载启动文件，已经连上的 SSH 需要重新登录；工具不能事后接管它们。`Ctrl+C` 停止服务后，新登录直接执行原生 SSH。
-
-**Ghostty 用户不用关闭 `ssh-env` / `ssh-terminfo`。** Ghostty 1.4 的内置 `ssh` 会在第一个提示符出现时接管命令，再由 `ghostty +ssh` 调用外部 SSH。本工具让它选中专用后端而不是绕过图片通道，保留 Ghostty 原有的功能。不需要改 Ghostty 或手动重绑 `Ctrl+V`。升级后运行一次 `cc-remote-clip` 并新开本地窗口；`doctor dev` 在这种窗口中还会显示 `Ghostty +ssh 的后端：已接入`。只见服务“就绪”而登录前没有“本次 ssh 已接入”，**不代表这个登录能传图**。
-
-## 工作原理
-
-入口从窗口移到了**每次交互 SSH 登录**。服务在线且调用是普通登录时，Mac 上的包装层通过 PTY 转发输入输出，启动真正的 OpenSSH，为这次登录分配私有控制 socket。每个终端、每次登录各自绑定，即使两个窗口连接同一个 `dev`，也不会根据窗口标题或当前桌面焦点猜目标。
-
-按 `Ctrl+V` 后，先核对本 PTY、前台 SSH PID 和已认证主连接，再取 Mac 剪贴板的图片。通过原连接的辅助会话将 PNG 写入远端私有临时文件，再把路径作为一次终端粘贴送回**原会话**。不会自动回车，不会把二进制或 Base64 打到输入框。图片目录权限 `0700`、文件 `0600`，通常约两分钟后清理；不负责清理 Claude 自己的会话记录。[架构与安全边界](docs/architecture.md)
-
-## 与 cc-clip 的区别
-
-对比的是 [cc-clip 的 macOS → Linux Claude Code 模式](https://github.com/ShunmeiCho/cc-clip/tree/c7e25a177ca1b59169e26aef9e2a90b80b15a86b)。
-
-| | cc-remote-clip（本项目） | cc-clip |
-| --- | --- | --- |
-| 由谁发起 | 本机 SSH 包装层收到目标会话的快捷键，主动上传图片 | 远端 `xclip` / `wl-paste` 适配器响应 Claude 的剪贴板读取请求 |
-| Claude 怎样取得图片 | 通过该会话中粘入的远端临时文件路径 | 通过反向转发请求 Mac 服务，适配器将图像字节写到 stdout |
-| 部署 | 仅 Mac；需要能透传按键的本地交互 shell | Mac 服务 + 每个受信任远端的适配器、PATH 和凭据 + SSH 反向转发 |
+适用于 macOS 上使用系统 OpenSSH 的交互式 zsh、bash 和 fish。终端需要能把 `Ctrl+V` 交给程序；不需要安装终端插件或修改 Ghostty 配置。
 
 ## 安装
 
-**当前工作树（0.2.0，新接入方案）：**
+**Cargo（当前源码为 0.2.1）**：在项目目录中运行：
 
 ```sh
 cargo install --locked --path . --force
 ```
 
-**已发布版本：** [GitHub Releases](https://github.com/Reid00/cc-remote-clip/releases) 同时提供 Apple Silicon 和 Intel 版本。**如果最新发布标签仍是 `v0.1.0`，下面的安装途径得到的是旧的 Ghostty 版，并非上述 shell 接入方案。** 当前工作树的修改不自动发布到 GitHub 或 crates.io。
+**curl（已发布版本）**：从 [GitHub Releases](https://github.com/Reid00/cc-remote-clip/releases) 下载适合 Apple Silicon 或 Intel Mac 的二进制，校验 SHA-256 后安装到 `~/.local/bin`，无需 sudo 或 Cargo：
 
 ```sh
-# Cargo，从已发布的 Git 标签编译（不用克隆仓库）
-cargo install --locked --git https://github.com/Reid00/cc-remote-clip.git --tag v0.1.0 cc-remote-clip
-
-# curl，安装最新公开 Release，校验 SHA-256 后写入 ~/.local/bin；不需要 sudo 或 Cargo
 curl --proto '=https' --tlsv1.2 -fsSL https://github.com/Reid00/cc-remote-clip/releases/latest/download/install.sh | sh
 ```
 
-只有运行 `serve` 才安装接入，不是 `cargo install` 或 curl 脚本本身。使用 `cc-remote-clip --version` 检查实际二进制。
+用 `cc-remote-clip --version` 确认实际版本。**源码版本不等于最新 Release**：如果安装后显示 `0.1.x`，它不包含下文的普通 SSH 接入方式；需要 Ghostty 的 `+ssh` 修复时，请使用 `0.2.1` 源码或包含该修复的 Release。本项目未发布到 crates.io。
 
-## 范围与排查
+## 使用
 
-- **支持的是普通、新建的交互式 `/usr/bin/ssh` 登录**，例如 `ssh dev`、`ssh -p 2222 user@host`、`ssh -J jump dev`。支持的 shell、终端透传按键以及远端允许至少两个 SSH session 通道，三者都需要。**不等于所有 Claude 窗口**：从 A 再 `ssh B`、VS Code Remote-SSH 扩展、mosh 或容器内不同文件系统不在此方案范围。请在 Claude 输入框中按键；工具不能判断远端当前应用是否 Claude。
-- **不改变已有 SSH 用途。** 非交互命令、管道、端口转发专用调用、`ssh -G`、`ssh -T`、显式控制 socket 或已有共享主连接配置走原生 SSH；`scp`、`sftp` 不接入。已有自定义 `ssh` 别名、函数或非系统客户端不会被强行覆盖；`/usr/bin/ssh` 可显式绕开。
-- **诊断：** 在新开的**本地 shell**里运行 `cc-remote-clip doctor dev` 和 `type ssh`。服务就绪以用户目录中的内核文件锁为准，不再依赖长期留在 `/tmp` 下的服务 socket；新登录会按需重建私有会话目录。服务须在线，shell 须已加载本工具的函数。终端或编辑器如果截走 `Ctrl+V`，服务收不到它；系统级快捷键不能被后台服务绕过。
-- **回滚：** 停止服务后运行 `cc-remote-clip uninstall-hooks`，新开终端即恢复原状。只移除可识别的本工具接入块。升级时会尝试退役 v0.1 自己安装且未被修改的快速操作/SSH 片段，不恢复整份 SSH 备份，不覆盖用户自定义配置。若你曾**自行**在 Ghostty 写入 `command = ... relay`，可以自行移除；新方案不会编辑 Ghostty 的配置文件。
+1. **在 Mac 上**运行 `cc-remote-clip`（等同于 `cc-remote-clip serve`），并保持服务运行。首次启动会为当前用户的交互式 shell 安装 SSH 接入，不会替你登录远端。
+2. **新开一个本地终端**，输入平时使用的命令，例如 `ssh dev`。登录前应看到 **`[cc-remote-clip] 本次 ssh 已接入`**。已有 SSH 会话不能补接，需要重新登录。
+3. **在远端**进入项目目录，手动运行 `claude`。在 Mac 复制图片，或按 `Control+Shift+Command+4` 截图到剪贴板，然后回到 Claude 输入框按 **Control+V**。看到 `[Image #1]` 后再输入问题、按回车发送。
+
+`ssh server1`、`ssh server2` 或 `ssh -J jump dev` 用法相同，不需要 `cc-remote-clip dev`。普通文字仍用终端原有的粘贴快捷键（macOS 通常是 `Command+V`）。
+
+## 工作原理
+
+工具绑定的是**一次 SSH 登录**，而不是当前有焦点的窗口。按图片粘贴键时，本机先确认这个终端的前台进程和已认证的 SSH 主连接，再读取剪贴板。随后分两条通道完成粘贴：
+
+- **辅助通道传图片**：复用同一连接，把 PNG 写入目标机的私有临时文件。工具只在按下粘贴键且确认有图像时传图，不会在复制时后台同步。远端目录权限为 `0700`，文件为 `0600`，正常情况下约两分钟后清理。
+- **原交互通道传路径**：核对原连接仍有效后，把远端路径作为一次粘贴送回原终端。Claude Code 从该路径读取图片；工具不自动按回车。切到另一个窗口不会改变本次图片的目标。
+
+[架构、时序与安全边界](docs/architecture.md) · [发布说明](docs/releasing.md)
+
+## 没有出现图片？
+
+先看**这次登录**有没有出现「本次 ssh 已接入」。服务窗口显示「就绪」只能说明服务启动了，不能证明另一个终端的登录已经接入。在**新的本地 shell**（不是远端）运行：
+
+```sh
+cc-remote-clip doctor dev
+```
+
+- **没有接入提示**：检查服务是否在线、当前 shell 是否加载接入、目标 SSH 配置是否支持普通交互登录。Ghostty 1.4 启用 `ssh-env` 或 `ssh-terminfo` 时，还应看到 `Ghostty +ssh 的后端：已接入`。无需关闭这些功能。已有的自定义 `ssh` 别名、客户端或共享连接配置不会被强行替换。
+- **已接入但没有附件**：确认复制的是图像而非网址，终端没有截走 `Ctrl+V`，远端 `/tmp` 可写，且 SSH 服务允许同一连接打开第二个会话通道（`MaxSessions` 至少为 2）。输入和输出图片上限为 32 MiB，最多 4000 万像素。
+- **注意目标主机**：可以通过 `-J` 直达最终目标。不要从 `ssh A` 再手动 `ssh B` 后向 B 粘图：Mac 只能确认连接到了 A。VS Code 的本地集成终端可以运行普通 `ssh`；Remote-SSH 扩展和 mosh 不走此路径。
+
+在运行服务的终端按 `Ctrl+C` 可停止服务，后续新登录仍可使用原生 SSH。如需撤销 shell 接入，停止服务后运行 `cc-remote-clip uninstall-hooks`，再新开终端即可。

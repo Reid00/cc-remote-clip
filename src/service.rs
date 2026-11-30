@@ -100,7 +100,7 @@ pub(crate) fn serve() -> Result<()> {
             #[cfg(target_os = "macos")]
             crate::setup::first_run()?;
             eprintln!(
-                "cc-remote-clip 已运行，已检查 shell 接入。在新的本地终端中直接使用 ssh 即可。"
+                "cc-remote-clip is already running. Shell integration has been checked. Open a new local terminal and use ssh as usual."
             );
             return Ok(());
         }
