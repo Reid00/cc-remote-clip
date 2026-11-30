@@ -5,19 +5,18 @@ use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::process::getuid;
 use std::env;
 use std::fs::{self, OpenOptions};
+use std::fs::{File, TryLockError};
 use std::io::ErrorKind;
 use std::io::{Read, Write};
-use std::net::Shutdown;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use std::time::Instant;
 
-// A short, per-uid private directory fits Darwin's 104-byte sockaddr_un, including
-// the temporary suffix OpenSSH appends while creating its control socket.
+// Only a single login's OpenSSH ControlPath needs to be short on Darwin. The
+// daemon's discovery/ready state must NOT share its lifetime with /tmp.
 pub(crate) fn location() -> PathBuf {
     PathBuf::from(format!("/tmp/cc-clip-{}", getuid().as_raw()))
 }
@@ -30,127 +29,93 @@ fn private(dir: &Path) -> Result<()> {
     );
     Ok(())
 }
+pub(crate) fn ensure_session_root(dir: &Path) -> Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => (),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.into()),
+    }
+    private(dir)
+}
+
+// A kernel lease is enough: this service never receives clipboard data or RPCs.
+// An unlocked leftover file is *not* a live service. Exiting, SIGKILL, or a
+// reboot releases the lock automatically. Never unlink a lease in normal use:
+// a recreated pathname could describe a different inode from the live lock.
+const READY: &str = "ssh-wrapper-v2.ready.lock";
+fn state_dir() -> Option<PathBuf> {
+    let home = PathBuf::from(env::var_os("HOME")?);
+    home.is_absolute()
+        .then(|| home.join(".local/share/cc-remote-clip"))
+}
+fn lease(dir: &Path, name: &str, create: bool) -> Result<File> {
+    private(dir)?;
+    let path = dir.join(name);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(create)
+        .create(create)
+        .mode(0o600)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(&path)?;
+    let m = file.metadata()?;
+    ensure!(
+        m.is_file()
+            && m.nlink() == 1
+            && m.uid() == getuid().as_raw()
+            && m.mode() & 0o077 == 0
+            && same_socket(&m, &path.symlink_metadata()?),
+        "服务状态文件不安全或已被替换"
+    );
+    Ok(file)
+}
+fn probe(dir: &Path) -> bool {
+    let Ok(file) = lease(dir, READY, false) else {
+        return false;
+    };
+    // Shared probes don't make one another look like a running daemon.
+    matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
+}
+pub(crate) fn running() -> bool {
+    state_dir().is_some_and(|dir| probe(&dir))
+}
 pub(crate) fn surface(s: &str) -> bool {
     !s.is_empty() && s.len() <= 24 && s.bytes().all(|c| c.is_ascii_alphanumeric())
 }
-
-// OpenSSH Match exec. No clipboard or GUI access, no hooks on the remote.
 pub(crate) fn enabled() -> bool {
-    reachable(
-        &location(),
-        &env::var("GHOSTTY_SURFACE_ID").unwrap_or_default(),
-    )
+    env::var("GHOSTTY_SURFACE_ID").is_ok_and(|s| surface(&s)) && running()
 }
-fn reachable(dir: &Path, id: &str) -> bool {
-    surface(id) && private(dir).is_ok() && UnixStream::connect(dir.join("service.sock")).is_ok()
-}
+
 pub(crate) fn serve() -> Result<()> {
-    let dir = location();
-    match fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Ok(()) => (),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-        Err(e) => return Err(e.into()),
+    let dir = state_dir().context("HOME 不是绝对路径")?;
+    #[cfg(target_os = "macos")]
+    crate::setup::prepare_service_dir(&dir)?;
+    let start = lease(&dir, "serve-v2.lock", true)?;
+    // Serializes first-run edits too. A second invocation is idempotent, not a
+    // second daemon, and never unlinks an active service's state.
+    if let Err(err) = start.try_lock() {
+        if matches!(err, TryLockError::WouldBlock) && probe(&dir) {
+            // The daemon only holds a kernel lease. After an in-place upgrade
+            // refresh owned shell assets without stopping an existing login.
+            #[cfg(target_os = "macos")]
+            crate::setup::first_run()?;
+            eprintln!(
+                "cc-remote-clip 已运行，已检查 shell 接入。在新的本地终端中直接使用 ssh 即可。"
+            );
+            return Ok(());
+        }
+        return Err(err).context("服务正在启动或无法锁定服务目录");
     }
-    private(&dir)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .write(true)
-        .open(dir.join("service.lock"))?;
-    lock.try_lock()
-        .context("已有服务在运行，或无法锁定服务目录")?;
     #[cfg(target_os = "macos")]
     crate::setup::first_run()?;
-    let path = dir.join("service.sock");
-    if let Ok(m) = path.symlink_metadata() {
-        ensure!(
-            m.file_type().is_socket() && m.uid() == getuid().as_raw(),
-            "服务路径被其他文件占用"
-        );
-        fs::remove_file(&path)?;
-    }
-    let listener = UnixListener::bind(&path)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    eprintln!("cc-remote-clip 就绪。在 Ghostty 照常 ssh 登录并运行 claude；Ctrl+C 停止服务。");
-    for stream in listener.incoming() {
-        let mut stream = stream?;
-        if !paste_requested(&mut stream) {
-            continue;
-        }
-        match paste_once() {
-            Ok(()) => {
-                let _ = stream.write_all(b"ok");
-            }
-            Err(err) => {
-                eprintln!("cc-remote-clip: {err:#}");
-                let _ = write!(stream, "{err:#}");
-            }
-        }
-    }
-    Ok(())
-}
-fn paste_requested(stream: &mut UnixStream) -> bool {
-    // A Match exec availability probe connects and immediately closes. Darwin
-    // can return EINVAL even from setsockopt on that peer: this is not a daemon error.
-    let mut byte = [0; 1];
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .is_ok()
-        && stream.read_exact(&mut byte).is_ok()
-        && byte == *b"P"
-}
-pub(crate) fn request() -> Result<()> {
-    let dir = location();
-    private(&dir).context("请先启动本机服务")?;
-    let mut stream = UnixStream::connect(dir.join("service.sock"))
-        .context("请先在本机运行 cc-remote-clip serve")?;
-    stream.write_all(b"P")?;
-    stream.shutdown(Shutdown::Write)?;
-    let mut reply = String::new();
-    stream.take(8192).read_to_string(&mut reply)?;
-    ensure!(reply == "ok", "本机服务未完成粘贴：{reply}");
-    Ok(())
-}
-
-#[derive(Debug, Eq, PartialEq)]
-struct Pane {
-    id: String,
-    pid: u32,
-    tty: String,
-}
-fn ghostty(args: &[&str]) -> Result<String> {
-    let out = Command::new("/usr/bin/osascript")
-        .args(["-e", include_str!("../macos/ghostty.applescript")])
-        .args(args)
-        .output()?;
-    ensure!(
-        out.status.success(),
-        "Ghostty 自动化失败：{}",
-        String::from_utf8_lossy(&out.stderr).trim()
+    ensure_session_root(&location())?;
+    let ready = lease(&dir, READY, true)?;
+    ready.try_lock().context("无法标记服务就绪")?;
+    eprintln!(
+        "cc-remote-clip 就绪。在新开的本机终端中照常 ssh 登录，再运行 claude；保持此进程运行，Ctrl+C 停止服务。"
     );
-    Ok(String::from_utf8(out.stdout)?.trim_end().to_owned())
-}
-impl Pane {
-    fn current() -> Result<Self> {
-        let text = ghostty(&["snapshot"])?;
-        let fields: Vec<_> = text.lines().collect();
-        ensure!(
-            fields.len() == 3 && !fields[0].is_empty() && fields[2].starts_with("/dev/tty"),
-            "Ghostty 未提供前台终端信息（需要 1.4+）"
-        );
-        Ok(Self {
-            id: fields[0].into(),
-            pid: fields[1].parse()?,
-            tty: fields[2].into(),
-        })
-    }
-    fn send(&self, op: &str, text: &str) -> Result<()> {
-        ghostty(&[op, &self.id, &self.pid.to_string(), &self.tty, text])?;
-        Ok(())
-    }
-    fn is_ssh(&self) -> Result<bool> {
-        is_ssh_on_tty(self.pid, Path::new(&self.tty))
+    loop {
+        std::thread::park();
     }
 }
 
@@ -183,6 +148,7 @@ fn mux(socket: &Path) -> Command {
     ]);
     cmd
 }
+#[cfg(test)]
 fn socket_for(dir: &Path, pid: u32) -> Result<PathBuf> {
     Ok(socket_for_surface(dir, pid, None)?.0)
 }
@@ -394,67 +360,51 @@ fn transfer(child: &mut Child, data: &[u8], timeout: Duration) -> Result<Vec<u8>
     result
 }
 
-fn paste_once() -> Result<()> {
-    let pane = Pane::current().context("开始粘贴：无法确认来源分屏")?;
-    if !pane.is_ssh()? {
-        return pane.send("pass", "").context("非 SSH 按键透传");
-    }
-    let socket = socket_for(&location(), pane.pid).context("未确认 SSH 连接，未读剪贴板")?;
-    let Some(image) = crate::clipboard::read_image().context("读取图片")? else {
-        return pane.send("pass", "").context("非图片按键透传");
-    };
-    ensure!(
-        Pane::current().context("上传前分屏复核，未上传")? == pane,
-        "焦点已变化，未上传图片"
-    );
-    let path = upload(&socket, &image, 120)?;
-    pane.send("paste", &path)
-        .context("图片已上传，但向原分屏投递未确认")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     #[test]
-    fn service_gate_needs_a_ghostty_surface_and_a_live_private_listener() {
-        let temp = tempfile::Builder::new()
-            .prefix("cc-gate-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let dir = temp.path();
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
-        let id = "0x1234567890abcdef";
-        assert!(!reachable(dir, id));
-        let listener = UnixListener::bind(dir.join("service.sock")).unwrap();
-        assert!(reachable(dir, id));
-        for invalid in ["", "../other", "longerthan24charactersareskipped"] {
-            assert!(!reachable(dir, invalid));
+    fn availability_requires_a_live_kernel_lease_not_a_socket_name() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("state");
+        let muxes = root.path().join("tmp");
+        ensure_session_root(&state)?;
+        ensure_session_root(&muxes)?;
+        assert!(!probe(&state));
+        let ready = lease(&state, READY, true)?;
+        assert!(!probe(&state));
+        ready.try_lock()?;
+        assert!(probe(&state));
+        // A new terminal can mount/recreate a different /tmp tree while serve is
+        // alive. Discovery must survive and the next login must recreate its root.
+        fs::rename(&muxes, root.path().join("other-tmp"))?;
+        assert!(probe(&state));
+        ensure_session_root(&muxes)?;
+        assert!(probe(&state));
+        drop(ready);
+        // A concurrently forked test child can briefly retain the open-file
+        // description until exec closes CLOEXEC fds. Wait for the last close.
+        let end = Instant::now() + Duration::from_secs(1);
+        while probe(&state) {
+            assert!(Instant::now() < end, "kernel lease remained held");
+            std::thread::sleep(Duration::from_millis(5));
         }
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(!reachable(dir, id));
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
-        drop(listener.accept().unwrap()); // drain the successful probe
-        drop(listener); // a concurrent fork may retain the fd briefly until exec
-        let end = std::time::Instant::now() + Duration::from_millis(750);
-        while reachable(dir, id) {
-            assert!(
-                std::time::Instant::now() < end,
-                "stale socket still accepting"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert!(state.join(READY).is_file());
+        Ok(())
     }
     #[test]
-    fn disconnected_ssh_probe_is_not_a_fatal_error_or_a_paste() -> Result<()> {
+    fn availability_rejects_unsafe_or_unowned_state_paths() -> Result<()> {
         let dir = tempfile::tempdir_in("/tmp")?;
-        let socket = dir.path().join("svc");
-        let listener = UnixListener::bind(&socket)?;
-        drop(UnixStream::connect(&socket)?);
-        assert!(!paste_requested(&mut listener.accept()?.0));
-        let mut action = UnixStream::connect(&socket)?;
-        action.write_all(b"P")?;
-        action.shutdown(Shutdown::Write)?;
-        assert!(paste_requested(&mut listener.accept()?.0));
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let file = dir.path().join("other");
+        let held = File::create(&file)?;
+        held.try_lock()?;
+        std::os::unix::fs::symlink(&file, dir.path().join(READY))?;
+        assert!(!probe(dir.path()));
+        assert!(lease(dir.path(), READY, true).is_err());
+        assert!(surface("0x1234567890abcdef"));
+        assert!(!surface("../other"));
         Ok(())
     }
     #[test]
@@ -506,18 +456,14 @@ mod tests {
             .args(["-p", &format!("{pid}"), "-o", "tty="])
             .output()
             .unwrap();
-        let pane = Pane {
-            id: "fixture".into(),
-            pid,
-            tty: format!(
-                "/dev/{}",
-                String::from_utf8(tty.stdout)
-                    .unwrap()
-                    .trim()
-                    .trim_start_matches("/dev/")
-            ),
-        };
-        assert!(pane.is_ssh().unwrap(), "{pane:?}");
+        let tty = format!(
+            "/dev/{}",
+            String::from_utf8(tty.stdout)
+                .unwrap()
+                .trim()
+                .trim_start_matches("/dev/")
+        );
+        assert!(is_ssh_on_tty(pid, Path::new(&tty)).unwrap());
         let socket = socket_for(Path::new(&env::var("CLIP_TEST_SOCKETS").unwrap()), pid).unwrap();
         let path = upload(
             &socket,

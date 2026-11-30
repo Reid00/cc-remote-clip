@@ -1,8 +1,8 @@
 [package]
 name = "cc-remote-clip"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2024"
-description = "Paste images from a Mac into Claude Code running over SSH in Ghostty"
+description = "Paste Mac clipboard images into Claude Code over ordinary interactive SSH"
 repository = "https://github.com/Reid00/cc-remote-clip"
 readme = "README.md"
 # Distributed from tagged Git sources and GitHub Releases, not crates.io.

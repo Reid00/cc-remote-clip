@@ -1,7 +1,9 @@
-"""macOS loopback tests: python3 -I tests/loopback.py [--service|--relay|--relay-desktop].
+"""macOS loopback tests: python3 -I tests/loopback.py [--wrapper|--service|--relay|--relay-desktop].
 
+--wrapper runs normal interactive zsh logins, with no GUI, clipboard or personal config.
 Only --relay-desktop opens a GUI. It requires a person at the keyboard.
 CC_CLIP_TEST_RUNNER may name an absolute, trusted prebuilt Cargo test executable.
+CC_CLIP_TEST_BIN may likewise name the real cc-remote-clip binary for passthrough checks.
 """
 import argparse
 import base64
@@ -28,12 +30,24 @@ import time
 
 PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC')
 FIXTURE = 'relay::tests::fixture_shell'
+WRAPPER = 'wrapper::tests::fixture_connection'
 ANSI = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]')
 
 
 def executable(path, body):
     path.write_text('#!/bin/sh\n' + body + '\n')
     path.chmod(0o700)
+
+
+def cargo_executable(variable, args):
+    path = os.environ.get(variable)
+    if path:
+        if not (Path(path).is_absolute() and Path(path).is_file() and os.access(path, os.X_OK)):
+            raise ValueError(f'{variable} must name an absolute path to a trusted executable')
+        return path
+    built = sp.check_output(['cargo', *args, '--locked', '--offline', '--message-format=json'],
+                            cwd=Path(__file__).resolve().parents[1], text=True, timeout=120)
+    return next(obj['executable'] for obj in map(json.loads, built.splitlines()) if obj.get('executable'))
 
 
 def prepare(d):
@@ -45,25 +59,18 @@ def prepare(d):
         directory.mkdir()
     (config / '.claude.json').write_text(json.dumps({'hasCompletedOnboarding': True, 'theme': 'dark',
         'projects': {str(work): {'hasTrustDialogAccepted': True}}}))
-    # --bare skips keychain reads, plugins, and hooks. The only provider is a closed
-    # loopback port; no recorded credential is available to either SSH or Claude.
+    # --bare skips keychain reads, plugins and hooks. Only loopback is used for
+    # the provider and any HTTP(S) proxy; no recorded credential is present.
     q = shlex.quote
     executable(bins / 'claude', 'exec /usr/bin/env -i ' + ' '.join(q(s) for s in [
         'HOME=' + str(home), 'CLAUDE_CONFIG_DIR=' + str(config), 'PATH=/usr/bin:/bin',
         'TERM=xterm-256color', 'LANG=en_US.UTF-8', 'ANTHROPIC_BASE_URL=http://127.0.0.1:1',
-        'ANTHROPIC_AUTH_TOKEN=local-fixture', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1', cli,
+        'ANTHROPIC_AUTH_TOKEN=local-fixture', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1',
+        'HTTP_PROXY=http://127.0.0.1:1', 'HTTPS_PROXY=http://127.0.0.1:1', 'NO_PROXY=127.0.0.1', cli,
         '--bare', '--strict-mcp-config']) + ';')
     for key in ('host', 'client'):
         sp.run(['/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-C', 'fixture', '-N', '', '-f', d/key], check=True, timeout=10)
-    runner = os.environ.get('CC_CLIP_TEST_RUNNER')
-    if runner:
-        if not (Path(runner).is_absolute() and Path(runner).is_file() and os.access(runner, os.X_OK)):
-            raise ValueError('CC_CLIP_TEST_RUNNER must be an absolute path to a trusted test executable')
-    else:
-        built = sp.check_output(['cargo', 'test', '--locked', '--offline', '--no-run', '--message-format=json'],
-                                cwd=Path(__file__).resolve().parents[1], text=True, timeout=120)
-        runner = next(obj['executable'] for obj in map(json.loads, built.splitlines()) if obj.get('executable'))
-    return runner, work, bins
+    return cargo_executable('CC_CLIP_TEST_RUNNER', ['test', '--no-run']), work, bins
 
 
 def stop_child(child):
@@ -78,7 +85,7 @@ def stop_child(child):
 
 
 @contextlib.contextmanager
-def loopback(d, relay=False):
+def loopback(d, relay=False, jump=False):
     bins, home = d/'bin', d/'home'
     sshd = d/'sshd_config'
     sshd.write_text(f'HostKey {d}/host\nAuthorizedKeysFile {d}/client.pub\nUsePAM no\n'
@@ -104,16 +111,23 @@ def loopback(d, relay=False):
         port = listener.getsockname()[1]
         pub = (d/'host.pub').read_text().split()
         (d/'hosts').write_text(f'[127.0.0.1]:{port} {pub[0]} {pub[1]}\n')
-        (d/'ssh_config').write_text(f'Host fixture\n HostName 127.0.0.1\n Port {port}\n'
+        aliases = 'fixture jump' if jump else 'fixture'
+        (d/'ssh_config').write_text(f'Host {aliases}\n HostName 127.0.0.1\n Port {port}\n'
             f' BatchMode yes\n IdentitiesOnly yes\n IdentityFile {d}/client\n IdentityAgent none\n'
             f' UserKnownHostsFile {d}/hosts\n GlobalKnownHostsFile /dev/null\n StrictHostKeyChecking yes\n'
             'Host *\n HostName 127.0.0.1\n Port 1\n BatchMode yes\n IdentityAgent none\n')
-        # Each explicit accept services one new master. Uploads must reuse one; there
-        # is no SSH daemon listening on a system port and no background accept thread.
-        def accept(timeout=12):
+        if jump:
+            # Only this hop can forward, and only to the ephemeral fixture endpoint.
+            (d/'jump_config').write_text(sshd.read_text().replace('DisableForwarding yes',
+                f'AllowTcpForwarding local\nPermitOpen 127.0.0.1:{port}\nAllowStreamLocalForwarding no\n'
+                'AllowAgentForwarding no\nX11Forwarding no\nPermitTunnel no'))
+        # Explicit accepts only. No system port or accept thread; an upload cannot
+        # silently pass this test by creating a new TCP connection to the same host.
+        def accept(timeout=12, via_jump=False):
             listener.settimeout(timeout)
+            cfg = d/'jump_config' if via_jump else sshd
             with listener.accept()[0] as conn, (d/'server.log').open('ab') as log:
-                proc = sp.Popen(['/usr/sbin/sshd', '-i', '-e', '-f', sshd], stdin=conn, stdout=conn, stderr=log)
+                proc = sp.Popen(['/usr/sbin/sshd', '-i', '-e', '-f', cfg], stdin=conn, stdout=conn, stderr=log)
             servers.callback(stop_child, proc)
             return proc
         yield accept
@@ -263,16 +277,21 @@ def recorded_input(path):
     return bytes(result)
 
 
-def record_claude(d, work):
-    # The server-side audit starts only AFTER the user types 'claude' in the shell.
-    # A fresh record per SSH master lets the assertions distinguish input from output
-    # (UI redisplays a chip even in history). Not a fake client or a source of input.
+def record_claude(d, work, guarded=False):
+    # This audit starts only AFTER the user types 'claude' in the remote shell.
+    # A record per SSH master distinguishes input from redisplayed output/history.
     bins = d/'bin'
     offline = bins/'offline-claude'
     (bins/'claude').rename(offline)
+    if guarded:
+        guard = d/'fixture-input.py'  # sshd need not read the user's checkout (e.g. macOS Documents)
+        shutil.copyfile(Path(__file__).with_name('fixture_input.py'), guard)
+        command = shlex.join([sys.executable, '-I', str(guard), str(d), str(offline)])
+    else:
+        command = f'/usr/bin/script -Frq "{d}/input-$2" {shlex.quote(str(offline))}'
     executable(bins/'claude', f'[ "$PWD" = {shlex.quote(str(work))} ] || exit 1\n'
         'set -- $SSH_CONNECTION\ncase "$2" in ""|*[!0-9]*) exit 1;; esac\n'
-        f'exec /usr/bin/script -Frq "{d}/input-$2" {offline}')
+        f'exec {command}')
 
 
 def fixture_env(d):
@@ -293,13 +312,15 @@ def fixture_env(d):
 
 
 @contextlib.contextmanager
-def pane(d, argv, env, name):
+def pane(d, argv, env, name=None):
     pid, fd = pty.fork()
     if pid == 0:
         try:
             os.chdir(d/'home')
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 32, 110, 0, 0))
-            os.execve(argv[0], argv, dict(env, GHOSTTY_SURFACE_ID=name, CLIP_TEST_READ_LOG=str(d/name)))
+            if name is not None:  # legacy relay only; a plain wrapper test adds NO terminal identity
+                env = dict(env, GHOSTTY_SURFACE_ID=name, CLIP_TEST_READ_LOG=str(d/name))
+            os.execve(argv[0], argv, env)
         finally:
             os._exit(127)
     try:
@@ -311,7 +332,7 @@ def pane(d, argv, env, name):
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGHUP)
             try:
-                wait_for(lambda: os.waitpid(pid, os.WNOHANG)[0], 'relay exit', 3)
+                wait_for(lambda: os.waitpid(pid, os.WNOHANG)[0], 'PTY child exit', 3)
             except AssertionError:
                 os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)
@@ -376,19 +397,143 @@ def synthetic(d, work, argv, env, accept):
           'drafts A=[Image #1], [Image #2] and B=[Image #1]; private PNGs expired; no prompt submitted.')
 
 
-def verify_cleanup(d, count):
+def verify_cleanup(d, count, raw=False):
     images = [path for _, path in uploads(d)]
     assert len(set(images)) == len(images) == count, 'expected a fresh upload per key'
     wait_for(lambda: all(not p.parent.exists() for p in images), 'remote grace-period cleanup', 10)
     for conn in {conn for conn, _ in uploads(d)}:
         port = conn.split()[1]
-        sent = recorded_input(d/('input-' + port))
+        log = d/('input-' + port)
+        sent = log.read_bytes() if raw else recorded_input(log)
         # The desktop may also send terminal-query replies. Check input, not echo, for
         # Enter (including CSI-u) and compare every bracketed frame exactly.
         assert not re.search(rb'[\r\n]|\x1b\[(?:13u|13;[0-9:]+u|27;[0-9]+;13~)', sent), (
             f'unexpected Enter delivered to Claude: {sent!r}')
         frames = re.findall(rb'\x1b\[200~([^\x1b]*)\x1b\[201~', sent)
-        assert frames == [os.fsencode(path) for c, path in uploads(d) if c == conn], 'wrong framed paste to Claude'
+        expected = [os.fsencode(path) for c, path in uploads(d) if c == conn]
+        assert frames == expected, 'wrong framed paste to Claude'
+        if raw:  # synthetic PTYs produce no terminal-query replies
+            assert sent == b''.join(b'\x1b[200~' + path + b'\x1b[201~' for path in expected), sent
+
+
+def passthrough(d, env, program, accept):
+    # Real CLI for restricted cases; NEVER send paste keys or launch Claude here.
+    # Compare bytes/exit codes with stock ssh without invoking personal config.
+    original, wrapped = ['/usr/bin/ssh'], [program, 'ssh-wrapper']
+    cfg = ['-F', str(d/'ssh_config')]
+    for flags in (['-V'], ['-G', *cfg, 'fixture'], ['-Q', 'cipher']):
+        native, actual = [sp.run(cmd + flags, stdin=sp.DEVNULL, capture_output=True, env=env, timeout=8)
+                          for cmd in (original, wrapped)]
+        assert (actual.returncode, actual.stdout, actual.stderr) == (0, native.stdout, native.stderr), (
+            f'changed ssh {flags} response', actual.stdout, actual.stderr)
+        assert native.returncode == 0
+    # A piped, non-PTY remote command uses its real stdout, stderr and exit code.
+    cmd = ['-T', *cfg, 'fixture', 'IFS= read -r x; printf "<%s>" "$x"; printf err >&2; exit 23']
+    with sp.Popen(wrapped + cmd, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, env=env) as p:
+        try:
+            accept()
+            out, err = p.communicate(b'fixture space and "quotes"\n', timeout=10)
+            assert (p.returncode, out, err) == (23, b'<fixture space and "quotes">', b'err'), (out, err)
+        finally:
+            stop_child(p)
+    # Even with local stdin/stdout attached to a terminal, a host + remote command
+    # must keep native behavior/exit status and must not force a remote shell login.
+    call = shlex.join(wrapped + cfg + ['fixture', 'printf restricted-command; exit 47'])
+    executable(d/'home/run-tty-check', 'printf "TTY check ready\\n"\n' + call + '; printf " status=%s\\n" "$?"')
+    with pane(d, ['/bin/zsh', '-i'], env) as terminal:
+        terminal.until('local-fixture>')
+        terminal.send(b'./run-tty-check\r')
+        terminal.until(r'(?m)^TTY check ready\r?$')
+        accept()
+        terminal.until(r'(?m)^restricted-command status=47\r?$')
+    assert not (d/'masters').exists() and not uploads(d), 'restricted call opened an interactive shell or uploaded'
+
+
+def wrapper_reads(d, i):
+    path = d/f'reads-{i}'
+    return path.read_bytes() if path.exists() else b''
+
+
+def wrapper(d):
+    if not __debug__:
+        raise RuntimeError('do not disable fixture assertions with Python -O')
+    runner, work, _ = prepare(d)
+    program = cargo_executable('CC_CLIP_TEST_BIN', ['build', '--bin', 'cc-remote-clip'])
+    assert (WRAPPER + ': test') in sp.check_output([runner, '--list'], text=True, timeout=8), 'missing wrapper fixture'
+    argv = [runner, '--ignored', '--exact', WRAPPER, '--nocapture', '--test-threads=1']
+    record_claude(d, work, guarded=True)
+    env = fixture_env(d)
+    runtime = d/'s'
+    del env['CLIP_TEST_SOCKETS']  # no legacy per-terminal config, service, or surface ID
+    env.update(CLIP_TEST_RUNTIME=str(runtime), CLIP_TEST_ENABLED='1')
+    assert not any(k.startswith(('GHOSTTY_', 'CC_REMOTE_CLIP_')) for k in env)
+    with (d/'home'/'.zshrc').open('a') as rc:
+        # A shell function for eligible interactive logins only. Rust libtest has no
+        # argv passthrough: NUL is the only separator that cannot occur in an argv.
+        rc.write('ssh() { printf "%s\\0" "$@" >| "$CLIP_TEST_ARGS" || return 1\n'
+                 f'  command {shlex.join(argv)}\n}}\n')
+    with loopback(d, relay=True, jump=True) as accept, contextlib.ExitStack() as shells:
+        passthrough(d, env, program, accept)
+        config = d/'ssh_config'
+        port = re.search(r'(?m)^ Port (\d+)$', config.read_text())[1]
+        assert 'Control' not in config.read_text(), 'fixture must not supply SSH multiplexing'
+        sessions = []
+        flags = [['-F', str(config), '-p', port, 'fixture'], ['-F', str(config), '-J', 'jump', 'fixture']]
+        for i, args in enumerate(flags):
+            local = dict(env, CLIP_TEST_ARGS=str(d/f'args-{i}'), CLIP_TEST_READ_LOG=str(d/f'reads-{i}'))
+            term = shells.enter_context(pane(d, ['/bin/zsh', '-i'], local))
+            term.until('local-fixture>')
+            mark_at = len(term.data)
+            term.send(b'echo \x16\r')  # fixture zle widget, no wrapper or real clipboard
+            term.until(r'(?m)^passed Ctrl\+V\r?$', start=mark_at)
+            term.until(r'passed Ctrl\+V[\s\S]*?local-fixture>', start=mark_at)
+            assert not wrapper_reads(d, i)
+            term.send((shlex.join(['ssh', *args]) + '\r').encode())
+            term.until(r'wrapper::tests::fixture_connection \.\.\.')  # drain the shell and libtest startup output before accept
+            try:
+                if '-J' in args:
+                    accept(via_jump=True)
+                accept()
+            except socket.timeout:
+                term.until('remote-fixture>', timeout=1)
+                raise
+            term.until('remote-fixture>')
+            assert (d/f'args-{i}').read_bytes() == b''.join(os.fsencode(arg) + b'\0' for arg in args)
+            masters = (d/'masters').read_text().splitlines()
+            assert len(set(masters)) == len(masters) == i + 1, 'expected a distinct interactive connection'
+            conn = masters[-1]
+            mark = d/('input-' + conn.split()[1])
+            assert not mark.exists() and b'Claude Code' not in term.data, 'Claude started before the user asked'
+            assert not wrapper_reads(d, i), 'read clipboard eagerly during login'
+            sockets = [p for p in runtime.rglob('*') if p.is_socket()]
+            assert len(sockets) == i + 1 and len({p.parent for p in sockets}) == len(sockets)
+            assert all(p.parent.parent == runtime and p.parent.stat().st_mode & 0o777 == 0o700 for p in sockets)
+            term.send(('cd ' + shlex.quote(str(work)) + ' && claude\r').encode())
+            term.until(r'Claude Code[\s\S]*❯')
+            if not mark.is_file():
+                raise RuntimeError('no input fuse; Control+V not sent')
+            sessions.append((term, conn))
+        for n, (i, chip) in enumerate(((0, 1), (1, 1), (0, 2)), 1):
+            term, expected = sessions[i]
+            term.send(b'\x16')  # only the actual key; never inject a remote path from this side
+            term.until(r'\[Image\s*#' + str(chip) + r'\]')
+            rows = uploads(d)
+            assert len(rows) == n and rows[-1][0] == expected, f'wrong SSH connection for key #{n}'
+            check_image(rows[-1][1])
+        assert [wrapper_reads(d, i) for i in range(2)] == [b'RR', b'R']
+        verify_cleanup(d, 3, raw=True)  # raw server input, including any rejected keys
+        for i, (term, _) in enumerate(sessions):
+            for _ in range(3):
+                term.send(b'\x03')
+                time.sleep(.15)
+            term.until('remote-fixture>')
+            term.send(b'exit\r')
+            term.until('local-fixture>')
+            assert b'test result: ok' in term.data, 'ssh wrapper failed on exit'
+            assert len(list(runtime.iterdir())) == 1 - i, 'per-login control directory not removed'
+    print('OK (ordinary zsh PTYs, no Ghostty or desktop): native SSH query/command passthrough; '
+          'direct -p and -J loopback logins; manual offline Claude; A got two chips, B one, '
+          'on their own SSH connections; no Enter, no general clipboard; images and muxes removed.')
 
 
 def require_no_legacy_service():
@@ -507,13 +652,16 @@ def relay(d, desktop):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--wrapper', action='store_true', help='two ordinary interactive ssh logins, one via -J; no GUI')
     mode.add_argument('--service', action='store_true', help='legacy GUI-service transfer (paste simulated)')
     mode.add_argument('--relay', action='store_true', help='synthetic Ctrl+V in two independent PTYs')
     mode.add_argument('--relay-desktop', action='store_true', help='open a fresh Ghostty for physical keyboard input')
     opts = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='ct-', dir='/tmp') as directory:
         root = Path(directory).resolve()
-        if opts.relay or opts.relay_desktop:
+        if opts.wrapper:
+            wrapper(root)
+        elif opts.relay or opts.relay_desktop:
             relay(root, opts.relay_desktop)
         else:
             smoke(root, opts.service)
