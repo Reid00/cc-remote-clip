@@ -29,9 +29,17 @@ impl Drop for RawMode {
 }
 
 pub(crate) fn run(
+    command: Command,
+    ready: Option<&[u8]>,
+    mut paste: impl FnMut(&mut File, &[u8]) -> io::Result<()>,
+) -> Result<ExitCode> {
+    run_with_child(command, ready, |pty, key, _pid| paste(pty, key))
+}
+
+pub(crate) fn run_with_child(
     mut command: Command,
     ready: Option<&[u8]>,
-    paste: impl FnMut(&mut File, &[u8]) -> io::Result<()>,
+    mut paste: impl FnMut(&mut File, &[u8], u32) -> io::Result<()>,
 ) -> Result<ExitCode> {
     let (rx, tx) = UnixStream::pair()?;
     let mut signals = Signals::with_pipe(rx, tx, SignalOnly, [SIGWINCH, SIGINT, SIGTERM, SIGHUP])?;
@@ -57,7 +65,8 @@ pub(crate) fn run(
     let guard = RawMode(original);
     let mut child = command.spawn().context("无法在本机终端启动子进程")?;
     drop(command); // Command otherwise retains slave fds and the relay never sees EOF.
-    let result = relay(master, &mut signals, ready, paste);
+    let pid = child.id();
+    let result = relay(master, &mut signals, ready, |pty, key| paste(pty, key, pid));
     drop(guard);
     if result.is_err() {
         let _ = child.kill();

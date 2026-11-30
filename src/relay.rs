@@ -58,27 +58,6 @@ pub(crate) fn run() -> Result<ExitCode> {
     )
 }
 
-pub(crate) fn doctor() -> Result<ExitCode> {
-    let id = env::var("GHOSTTY_SURFACE_ID").unwrap_or_default();
-    let pane = service::surface(&id);
-    let ready = service::enabled();
-    let active = env::var_os(ACTIVE).is_some();
-    println!(
-        "Ghostty 分屏标识：{}\n服务探测：{}\n当前 shell 经实验中继启动：{}",
-        if pane { "有" } else { "无或不支持" },
-        if ready { "已连接" } else { "未启用" },
-        if active { "是" } else { "否" }
-    );
-    println!(
-        "只检查本机；未读取剪贴板，未登录远端，未验证桌面按键。中继拒绝粘贴时会报告失败阶段。"
-    );
-    Ok(if pane && ready && active {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
-}
-
 /// Gets the kernel foreground group **on this PTY master**, not the foreground
 /// macOS application. Authentication prompts can have a foreground ssh too;
 /// a canonical tty or the absence of an authenticated mux must pass through.
@@ -117,7 +96,7 @@ fn pane_open(terminal: &impl std::os::fd::AsFd) -> Result<bool> {
         .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL))
 }
 
-struct Target {
+pub(crate) struct Target {
     pid: u32,
     socket: PathBuf,
     identity: fs::Metadata,
@@ -134,6 +113,17 @@ impl Target {
         Ok(Some(Self {
             pid,
             socket,
+            identity,
+        }))
+    }
+    pub(crate) fn for_child(master: &File, pid: u32, socket: &Path) -> Result<Option<Self>> {
+        if !socket.exists() || foreground(master)? != Some(pid) {
+            return Ok(None);
+        }
+        let identity = service::verify_master(socket, pid)?;
+        Ok(Some(Self {
+            pid,
+            socket: socket.into(),
             identity,
         }))
     }
@@ -176,36 +166,47 @@ fn run_shell(
                 return master.write_all(key);
             }
         };
-        let result = (|| -> Result<Option<String>> {
-            let bytes = image().context("读取图片失败")?;
-            target.check(master).context("上传前复核失败，未上传")?;
-            let Some(bytes) = bytes else { return Ok(None) };
-            ensure!(enabled(), "服务已停止，未上传");
-            let path = service::upload(&target.socket, &bytes, grace).context("SSH 上传未确认")?;
-            ensure!(enabled(), "服务已停止，已上传但未投递");
-            target
-                .check(master)
-                .context("图片已上传，但原任务已变化，未投递")?;
-            Ok(Some(path))
-        })();
-        match result {
-            Ok(Some(path)) => {
-                // One short write on the original PTY, never appended to another
-                // pane or followed by Enter. The relay keeps later input ordered.
-                input::write_path(master, &path).map_err(|err| {
-                    io::Error::new(
-                        err.kind(),
-                        format!("图片已上传，但向原 PTY 写入失败：{err}"),
-                    )
-                })
-            }
-            Ok(None) => master.write_all(key),
-            Err(err) => {
-                eprint!("\r\n[cc-remote-clip] {err:#}\r\n");
-                Ok(())
-            }
-        }
+        paste_to(master, key, &target, &enabled, &image, grace)
     })
+}
+
+pub(crate) fn paste_to(
+    master: &mut File,
+    key: &[u8],
+    target: &Target,
+    enabled: &impl Fn() -> bool,
+    image: &impl Fn() -> Result<Option<Vec<u8>>>,
+    grace: u8,
+) -> io::Result<()> {
+    let result = (|| -> Result<Option<String>> {
+        let bytes = image().context("读取图片失败")?;
+        target.check(master).context("上传前复核失败，未上传")?;
+        let Some(bytes) = bytes else { return Ok(None) };
+        ensure!(enabled(), "服务已停止，未上传");
+        let path = service::upload(&target.socket, &bytes, grace).context("SSH 上传未确认")?;
+        ensure!(enabled(), "服务已停止，已上传但未投递");
+        target
+            .check(master)
+            .context("图片已上传，但原任务已变化，未投递")?;
+        Ok(Some(path))
+    })();
+    match result {
+        Ok(Some(path)) => {
+            // One short write on the original PTY, never appended to another
+            // pane or followed by Enter. The relay keeps later input ordered.
+            input::write_path(master, &path).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("图片已上传，但向原 PTY 写入失败：{err}"),
+                )
+            })
+        }
+        Ok(None) => master.write_all(key),
+        Err(err) => {
+            eprint!("\r\n[cc-remote-clip] {err:#}\r\n");
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

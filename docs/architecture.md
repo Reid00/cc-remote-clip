@@ -1,55 +1,37 @@
-# 架构：一次 Ctrl+V 如何到达远端 Claude Code
+# 架构：绑定 SSH 登录，而不是某个终端应用
 
-普通 SSH 传递终端输入输出，不会把 Mac 剪贴板变成远端剪贴板。`relay` 解决的是这个差异：**在本地收到按键，从对应的 SSH 连接上传图片，再把远端文件路径粘贴到原分屏。** 图片和路径走不同的通道，Claude Code 最终读取的是它所在机器上的文件。
+## 部署与初始化
 
-## 部署边界
+Mac 上只需一个二进制。`serve` 在本用户的 `~/.local/share/cc-remote-clip/` 下持有启动锁和就绪锁，并在首次启动时为交互 zsh、bash、fish 安装 shell 接入。本机不开放 TCP 端口；远端不运行本工具，也不用装 X11、`xclip` 或其他剪贴板适配器。只有内核就绪锁确实被持有时，包装层才启用；单纯存在一个旧文件不是服务在线。进程退出会自动释放锁。`/tmp` 只用于短路径的 SSH 会话 socket，新登录可重建目录；清理这些短期文件不影响服务发现。服务不监听全局按键，也不轮询剪贴板。
 
-| 组件 | 在哪里运行 | 职责 |
-| --- | --- | --- |
-| `cc-remote-clip serve` | Mac，每个用户一个服务 | 准备本地接入配置，监听私有 Unix socket。SSH 和 relay 用它探测服务是否可用。在 **relay 模式下，图片不经过这个服务 socket**。 |
-| `cc-remote-clip relay` | Mac，每个启用的 Ghostty 分屏一个进程 | 启动用户原有的登录 shell，双向转发终端字节，处理本分屏的图片粘贴。没有可用服务时，直接执行原 shell。 |
-| 系统 OpenSSH | Mac 客户端和已有的远端 SSH 服务 | 用户照常 `ssh dev`。同一条已认证连接承载交互终端和一次性的上传通道，不为粘贴重新登录。 |
-| 远端 shell、临时文件、Claude Code | Unix 开发机 | 用 `sh`、`mktemp`、`cat`、`wc` 等常用命令保存和校验 PNG；Claude Code 从粘入的路径添加附件。无需部署本项目二进制、X11 或剪贴板适配器。 |
+**shell 接入 ≠ 替换 SSH。** shell 启动时定义的 `ssh` 函数保留所有参数边界，调用本机二进制的内部入口 `ssh-wrapper`；`scp`、`sftp` 和显式 `/usr/bin/ssh` 不经过这个函数。接入不需要 Ghostty 的 `GHOSTTY_SURFACE_ID`、AppleScript、菜单快捷键或终端模拟器设置。新 shell 才会加载；已运行的程序或已连接的 SSH 不会被接管。
 
-`cargo install` 安装的是一个 Mac 二进制，不是多个独立程序。不带参数运行等同于 `serve`。当前首次启动会配置 SSH 和兼容的快速操作，**不会把 Ghostty 的默认启动命令改成 `relay`**。要走 relay 路径，需要该分屏本身通过 `relay` 启动，并把 `Ctrl+V` 交给终端，而非交给旧菜单快捷键。
+### Ghostty 内置 `+ssh` 的交接
 
-## 为什么 relay 知道按键来自哪个分屏
+启用 `ssh-env` 或 `ssh-terminfo` 的 Ghostty 会自行定义 `ssh`；例如 fish 的集成在第一次 `fish_prompt` 时才定义，晚于 `conf.d`。因此 shell hook 的环境标记不能独自证明接入。仅在这种 Ghostty 交互 shell 且原本解析到系统 OpenSSH 时，启动脚本将本工具的 `ghostty-bin` 加入该 shell 的 `PATH`。Ghostty 保留自己的函数、选项、环境传递和 terminfo 流程，`+ssh` 的外部后端解析到用户私有的 `ghostty-bin/ssh`。该入口检查调用来自 Ghostty 的进程，且为交互登录，随后才进入同一个 `ssh-wrapper`；非交互命令或其他进程调用后端仍原样执行 `/usr/bin/ssh`。普通终端不添加这个目录，用户自定义的 `ssh` 文件、别名和函数不会被本工具强行替换。`tests/ghostty_ssh.py` 专门使用已安装的 Ghostty 和 fish 首提示符来验证这个环节。
 
-普通分屏直接启动 shell。启用 relay 后，Ghostty 启动的是 `relay`；它创建一对 **PTY（伪终端）**，在内侧启动 `$SHELL` 的登录模式。shell 和后来运行的 `ssh` 把 PTY 当作自己的终端；relay 持有另一端，向内转发按键，向外转发屏幕输出和窗口尺寸变化。用户仍在原来的 shell 中选择目录、主机和远端程序。
+## 一次登录与粘贴
 
-例如，A 分屏连 `dev`，B 分屏也连 `dev`。在 A 按键时，事件直接进入 A 的 relay，不会广播给 B。两个分屏各有自己的 PTY；SSH 的 `ControlPath` 也包含 Ghostty 分屏标识 `${GHOSTTY_SURFACE_ID}` 和 OpenSSH 连接哈希 `%C`。**不靠窗口标题或主机名猜目标**，也不在上传完成后重新选择“现在有焦点的窗口”。
+1. **分类。** 如果标准输入输出不是终端、服务不在、参数不是普通交互登录，或者 `ssh -G` 展开的配置明确选择了远端命令、非 PTY、后台或自定义共享连接，包装层 `exec /usr/bin/ssh`，原样传参，不读取剪贴板。对符合条件的登录，`ssh -G` 只用于计算配置，不会发起认证；用户自定义的 `Match exec` 仍可能被 OpenSSH 执行。
+2. **建立会话。** 创建只属于此次登录的随机 `0700` 目录和控制 socket；用原参数启动系统 `ssh`，为此次连接添加 `-M -S <私有socket> -o ControlPersist=no`，不添加远端命令。内侧 PTY 成为 `ssh` 的控制终端，密码和主机密钥确认提示由 OpenSSH 自己处理。外侧是实际终端；中继照常转发输入、屏幕输出与窗口尺寸变化。关闭本次登录即释放本机临时目录。两个终端登录同一台主机仍是两条独立连接。
+3. **识别真实粘贴键。** 只处理从这次会话的终端送入的 `Ctrl+V`（包括已支持的扩展键盘编码）。处于 bracketed paste 范围的正文原样透传，不会因正文中含 `0x16` 而触发读图。包装层事先握有实际启动的 SSH 子进程 PID 和私有 socket 路径；按键时核对终端模式、前台进程组、子进程的 TTY、socket 所有者和 `ssh -O check` 返回的主进程 PID。无法验证或还在登录提示时，透传按键，不读取本机图片。
+4. **取图并上传。** 使用原生 macOS `NSPasteboard` 按需读图：截图/位图转 PNG，Finder 文件 URL 读取图片文件。读图期间剪贴板变化取消操作；上限 32 MiB、4000 万像素。复核原会话后，辅助 `ssh -T -S ...` 仅能在已认证连接中打开 exec 通道，找不到主连接时不会重新解析主机并另外登录。远端 `sh`、`mktemp`、`cat`、`wc` 等生成并校验 `/tmp/cc-clip.XXXXXXXXXX/image.png`；不在命令行或终端输入框里包含图片数据。
+5. **送回正确的输入框。** 只有 SSH 成功、返回的是允许的临时路径、原 PTY 仍在、前台仍是同一 SSH 且 socket 没被替换，才把路径用 bracketed paste 包裹后投递到**原 PTY**。用户仍在远端手工启动 `claude`，由 Claude 打开这个路径并显示 `[Image #1]`。中继不观察 Claude 的屏幕，也不替用户按回车；“收到路径”不表示消息已发送。后续按键保持顺序。
 
-## 一次图片粘贴的顺序
+## 隐私、失败与边界
 
-1. **识别按键。** relay 在本分屏的终端输入流识别 `Ctrl+V`（常见编码为 `0x16`）。普通输入照常转发；粘贴一段普通文字时，已经处于 bracketed paste 边界内的字节不会被当作新的图片快捷键。
-2. **先确认连接，再读图。** relay 查询内侧 PTY 的前台进程组和终端模式，核对前台是这个 TTY 上的 `ssh`。然后从该进程实际持有的 socket 中筛选本分屏的唯一候选，用 `ssh -O check` 核对主连接 PID，并记录 socket 的设备号和 inode。不是合格的 SSH 终端、尚未建立复用连接或服务不在时，relay 不读图，原键透传。
-3. **从 Mac 取 PNG。** 目标确认后才读取 `NSPasteboard`。截图或复制的位图可直接作为 PNG 或转换为 PNG；Finder 复制的图片文件则通过文件 URL 读取实际图片，而不是文件图标。读取中剪贴板变化会取消本次粘贴；没有图片则透传原键。输入和转换后的 PNG 上限为 32 MiB，像素上限为 4000 万。
-4. **用辅助通道传图片。** relay 再核验原分屏和连接，调用 `ssh -S <控制socket> -T`，复用交互登录的已认证连接。辅助通道只传二进制 PNG 和上传结果，不分配终端，也不允许找不到 socket 时退回到另一次登录。远端创建私有 `/tmp/cc-clip.XXXXXXXXXX/image.png`（目录 `0700`、文件 `0600`），核对字节数后返回路径。Mac 还要检查退出状态及路径格式；辅助上传超时为 30 秒。
-5. **用交互通道送路径。** 上传成功后再核验原 PTY 未挂断、前台 SSH 和控制 socket 仍是同一个，把远端绝对路径包在终端的 *bracketed paste* 标记之间（`ESC [ 200 ~` / `ESC [ 201 ~`），一次写回**原 PTY**。交互终端收到的是路径，不是 PNG 或 Base64。Claude Code 识别图片路径后在输入框显示 `[Image #1]`。relay 不追加回车，后续键入的回车也不会越过正在处理的粘贴。
+- 图片落到目标机私有临时文件（文件 `0600`，目录 `0700`）。通常约 120 秒后清理，远端强杀或崩溃可能残留；不删除 Claude 的历史。只在你信任的主机上使用。传输超时（30 秒）、目标变化、通道不足时不插入路径，辅助客户端失败不会有意关闭交互登录。
+- 原生远端命令、端口转发专用请求及自定义 SSH 复用设置有自己的语义，优先保留，不偷偷改写。如果只想绕过包装，可直接执行 `/usr/bin/ssh`。服务关闭后新登录完全透传；活动会话停止提供图片粘贴而不必退出 SSH。
+- 本机只能验证本机发起的 SSH 连接，不能识别远端再套一层 SSH 或容器，也不能让未向程序发送 `Ctrl+V` 的终端产生这个键。使用 `ssh -J jump final` 直达最终目标，而不是先登录跳板再手工登录最终主机。
+- `serve` 不意味着自动开机启动。升级时仅迁移可识别的旧接入；不修改用户手写的 Ghostty 配置。`uninstall-hooks` 提供可逆操作，`doctor [主机别名]` 检查本机就绪锁、shell 接入标记、会话 socket 数和可选的 SSH 有效配置，不读图或连接远端。
 
-因此，切到 B 分屏不会把 A 的路径发给 B；如果 A 关闭、SSH 断开或前台任务改变，复核失败就不再投递。**“已上传”不等于“已附加”**：若文件已经上传才发生变化，原主机上可能暂时仍有图片，按清理策略处理。正常情况下约 120 秒后删除工具创建的文件；远端进程被强杀或主机崩溃时可能残留。Claude Code 自己的会话记录不在清理范围内。
+## 源码地图
 
-## 与兼容模式的区别
-
-| 入口 | 如何接收按键、如何回填 |
+| 位置 | 职责 |
 | --- | --- |
-| **分屏 relay** | 输入本就属于某个 PTY；同一个 relay 读图、上传、写回该 PTY。不调用 AppleScript，不需要判断 Ghostty 是否为前台应用。 |
-| **macOS 快速操作**（`paste` → `serve`） | 菜单动作向服务发送粘贴请求，服务通过 AppleScript 查询 Ghostty 当前分屏，再通过 `input text` 回填。`Ghostty is not frontmost` 来自此路径。不要让它和 relay 同时占用 `Ctrl+V`。 |
-| **旧启动器**（`cc-remote-clip HOST`） | 工具自己创建 SSH 会话并在远端启动 `claude`。它是兼容入口，不是日常使用 relay 的前提。 |
-
-## 能判断什么，不能判断什么
-
-- relay 能确认本机前台的 **SSH 连接**，不能证明远端正在运行的程序一定是 Claude；请在 Claude 输入框中按键。在远端普通 shell 中，粘入的只会是路径，不会自动执行。
-- `ssh -J jump dev` 的最终目标仍是 `dev`。但先 `ssh A`、再在 A 上 `ssh B` 时，Mac 只认识 A，**不要**用此方式向 B 粘图。容器、mosh、跨机 tmux 等也不承诺同一个文件系统可见。
-- 新的 SSH 登录需要在服务可用时建立，且远端允许第二个会话通道（`MaxSessions` 至少为 2）。上传通道被拒、超时或回复不符合预期，不会插入未经确认的路径。工具不会后台同步剪贴板。
-- `doctor` 在 **Mac 本地、SSH 之前**检查分屏标识、服务连通性和 shell 的 relay 标记；它不读剪贴板，也不能替代真正按键后看到附件的验收。
-
-## 从源码开始阅读
-
-| 入口 | 关注点 |
-| --- | --- |
-| [`src/main.rs`](../src/main.rs)、[`src/setup.rs`](../src/setup.rs)、[`macos/ssh.conf`](../macos/ssh.conf) | 命令分流、首次启动的文件和快捷键配置、何时启用 SSH 复用。 |
-| [`src/session.rs`](../src/session.rs)、[`src/input.rs`](../src/input.rs) | PTY 生命周期、按键与输出转发、粘贴边界。 |
-| [`src/relay.rs`](../src/relay.rs) | `run_shell` 串起一次按键；`Target::get` / `Target::check` 获取并复核目标。 |
-| [`src/clipboard.rs`](../src/clipboard.rs)、[`src/service.rs`](../src/service.rs) | `read_image` 读取和校验本机图片；`socket_for_surface`、`verify_master`、`upload` 是 relay 直接调用的复用与传输函数，不是远程 API。 |
-| [`tests/loopback.py`](../tests/loopback.py) | `--relay` 用按键字节驱动两个独立 PTY、真实 OpenSSH 与 Claude，检查图片归属、无回车和清理；`--relay-desktop` 才要求操作者在 Ghostty 中按实体键。 |
+| [`src/setup.rs`](../src/setup.rs)、[`shell/`](../shell/) | 安装/回滚交互 shell 接入，安全迁移旧版文件。 |
+| [`src/main.rs`](../src/main.rs)、[`src/wrapper.rs`](../src/wrapper.rs) | 保留原始 `argv` 的内部入口、选取适用登录、原生回退、绑定独立 socket 和 OpenSSH 子进程。 |
+| [`src/session.rs`](../src/session.rs)、[`src/input.rs`](../src/input.rs) | PTY、信号与窗口、原键识别和 bracketed paste。 |
+| [`src/relay.rs`](../src/relay.rs)、[`src/clipboard.rs`](../src/clipboard.rs) | 核对目标、读取图片、复核并投递到同一次登录。 |
+| [`src/service.rs`](../src/service.rs) | 服务存活探测、已认证 mux 校验、SSH 辅助通道上传。 |
+| [`tests/loopback.py`](../tests/loopback.py) | 通过隔离的真实 OpenSSH 服务与 Claude UI，检验合成按键、附件归属、不自动提交、临时文件清理。它不替代用户在特定终端按实体键的验收。 |
