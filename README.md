@@ -41,8 +41,8 @@ To build a specific release, replace `--branch main` with `--tag <tag>` using a 
 
 ## Quick start
 
-1. **On your Mac**, run `cc-remote-clip` and leave it running. On first start, it sets up SSH integration for your interactive shells. It does not log in to a host for you.
-2. Open a **new local terminal** and connect as usual, for example `ssh dev` (use your own host name). Before login, look for `[cc-remote-clip] 本次 ssh 已接入` — this means image paste is enabled for this session. Sessions that were already open need to reconnect.
+1. **On your Mac**, run `cc-remote-clip start` (or just `cc-remote-clip`). It sets up SSH integration on first start, starts the local service in the background, and returns you to the prompt. You can close this terminal. It does not log in to a host for you or start automatically at login.
+2. Open a **new local terminal** and connect as usual, for example `ssh dev` (use your own host name). Before login, look for `[cc-remote-clip] Image paste enabled for this SSH session.` — this means image paste is enabled for this session. Sessions that were already open need to reconnect.
 3. **On the remote host**, open your project and run `claude`. Copy an image on your Mac, or take a screenshot to the clipboard with `Control+Shift+Command+4`. Press **Ctrl+V** at the Claude Code prompt. When `[Image #1]` appears, type your question and press Enter to send.
 
 For a jump host, use `ssh -J jump dev` so the connection ends at the intended host. For plain text, keep using your terminal's usual paste shortcut (typically `Command+V` on macOS).
@@ -58,7 +58,7 @@ Image paste is tied to **the SSH session where you press Ctrl+V**, not whichever
 
 ## No image at the prompt?
 
-Check whether **this login** showed the SSH integration message. Seeing `就绪` (ready) in the service terminal only confirms that the service started. In a **new local shell**, not on the remote host, run:
+Check whether **this login** showed the SSH integration message. Seeing `cc-remote-clip is running in the background.` only confirms that the local service started. In a **new local shell**, not on the remote host, run:
 
 ```sh
 cc-remote-clip doctor dev
@@ -66,8 +66,30 @@ cc-remote-clip doctor dev
 
 Replace `dev` with your SSH host name.
 
-- **No integration message:** Check that the service is running, the new shell loaded the integration, and the host supports an ordinary interactive SSH login. With Ghostty 1.4's `ssh-env` or `ssh-terminfo` enabled, `doctor` should also print `Ghostty +ssh 的后端：已接入`. There's no need to disable those features. Existing custom `ssh` aliases, clients, and connection-sharing settings are left alone.
+- **No integration message:** Check that the service is running, the new shell loaded the integration, and the host supports an ordinary interactive SSH login. With Ghostty 1.4's `ssh-env` or `ssh-terminfo` enabled, `doctor` should also print `Ghostty +ssh backend: enabled`. There's no need to disable those features. Existing custom `ssh` aliases, clients, and connection-sharing settings are left alone.
 - **Connected, but no image:** Copy an image rather than a URL. Make sure the terminal passes through `Ctrl+V`, the remote `/tmp` is writable, and the SSH server allows a second session channel (`MaxSessions` of at least 2). Input and output images are limited to 32 MiB, with a 40-megapixel limit.
 - **Nested SSH or another transport:** If you run `ssh A` and then `ssh B`, the Mac can only verify the connection to A. Connect directly to B with `ssh -J A B` instead. A regular `ssh` from VS Code's local terminal works; its Remote-SSH extension and mosh don't use this integration.
 
-Press `Ctrl+C` in the service terminal to stop it. New logins will use ordinary SSH. To remove the shell integration, stop the service, run `cc-remote-clip uninstall-hooks` on your Mac, and open a new terminal.
+To check just the local service, run `cc-remote-clip status` on your Mac. It exits with `0` when the service is ready and `1` otherwise; unlike `doctor`, it does not check shell or SSH configuration. `cc-remote-clip stop` stops the service without closing SSH sessions.
+
+## Uninstall
+
+Run this **on your Mac**, not on the remote host:
+
+```sh
+cc-remote-clip uninstall
+```
+
+This stops the background service, removes the shell integration it manages, and uninstalls the copy you ran. Your own shell settings are preserved, and existing SSH sessions stay connected.
+
+- **Cargo install:** The command runs `cargo uninstall` for the matching installation root. Make sure `cargo` is on your `PATH`.
+- **Prebuilt binary:** The default `~/.local/bin` is recognized automatically. If you installed elsewhere, set `CC_REMOTE_CLIP_INSTALL_DIR` to the absolute path of that directory when running the command.
+
+To **keep the binary** but remove the shell integration, run these commands instead:
+
+```sh
+cc-remote-clip stop
+cc-remote-clip uninstall-hooks
+```
+
+After either option, open a new local terminal so your shell picks up the change.

@@ -126,7 +126,7 @@ fn normal_config(text: &[u8]) -> bool {
     tty && session
 }
 fn native(args: &[OsString]) -> Result<ExitCode> {
-    Err(Command::new(SSH).args(args).exec()).context("无法执行系统 /usr/bin/ssh")
+    Err(Command::new(SSH).args(args).exec()).context("Could not execute /usr/bin/ssh")
 }
 
 // The private `ghostty-bin/ssh` symlink is on PATH only in opted-in Ghostty
@@ -197,11 +197,11 @@ pub(crate) fn doctor(host: Option<&str>) -> Result<ExitCode> {
     let loaded = if ghostty_ssh_integration() {
         let backend = ghostty_backend_on_path();
         println!(
-            "Ghostty +ssh 的后端：{}",
+            "Ghostty +ssh backend: {}",
             if backend {
-                "已接入"
+                "enabled"
             } else {
-                "未接入（可能仍使用系统 ssh；请新开本地窗口）"
+                "not enabled (Ghostty may still be using system ssh; open a new local terminal)"
             }
         );
         backend
@@ -209,30 +209,30 @@ pub(crate) fn doctor(host: Option<&str>) -> Result<ExitCode> {
         hook
     };
     println!(
-        "本机服务：{}\n当前 shell 已加载 ssh 接入：{}",
+        "Local service: {}\nSSH integration loaded in this shell: {}",
         if running {
-            "已连接"
+            "running"
         } else {
-            "未运行或版本不符"
+            "not running or incompatible"
         },
         if loaded {
-            "是"
+            "yes"
         } else {
-            "否（首次启动后请新开本地终端）"
+            "no (open a new local terminal after starting the service)"
         }
     );
     let eligible = if let Some(host) = host {
         anyhow::ensure!(
             !host.is_empty() && !host.starts_with('-') && !host.contains(char::is_whitespace),
-            "请输入单个 SSH 主机别名"
+            "Enter a single SSH host alias"
         );
         let ok = config_supported(&[host.into()]);
         println!(
-            "目标的有效 SSH 配置：{}",
+            "Effective SSH configuration: {}",
             if ok {
-                "支持普通交互登录"
+                "supports interactive logins"
             } else {
-                "未接入（显式复用、转发、非交互或配置错误）；将保持原生 ssh"
+                "image paste disabled (explicit multiplexing, forwarding, noninteractive login, or invalid configuration); using native ssh"
             }
         );
         ok
@@ -253,7 +253,7 @@ pub(crate) fn doctor(host: Option<&str>) -> Result<ExitCode> {
         })
         .count();
     println!(
-        "本机包装连接的控制 socket 数：{wrappers}（文件计数，不验证远端）。无需设置终端；未读取剪贴板或发起 SSH 登录。"
+        "Local SSH control sockets: {wrappers} (file count only). This check does not connect to a remote host or read the clipboard."
     );
     Ok(if running && loaded && eligible {
         ExitCode::SUCCESS
@@ -275,12 +275,14 @@ fn connection(
     }
     if !config_supported(args) {
         eprintln!(
-            "[cc-remote-clip] 本次 SSH 配置未接入图片粘贴，保留原生登录；可在本机运行 cc-remote-clip doctor 主机别名 诊断。"
+            "[cc-remote-clip] Image paste is unavailable with this SSH configuration. Using native ssh. Run cc-remote-clip doctor <host> on your Mac to check."
         );
         return native(args);
     }
     if let Err(err) = service::ensure_session_root(runtime) {
-        eprintln!("[cc-remote-clip] 无法准备私有会话目录，回退到原生登录（无图片通道）：{err:#}");
+        eprintln!(
+            "[cc-remote-clip] Could not prepare a private session directory. Using native ssh without image paste: {err:#}"
+        );
         return native(args);
     }
     let dir = match Builder::new()
@@ -290,12 +292,16 @@ fn connection(
     {
         Ok(dir) => dir,
         Err(err) => {
-            eprintln!("[cc-remote-clip] 无法建立图片通道，保留原生 SSH：{err}");
+            eprintln!(
+                "[cc-remote-clip] Could not set up the image channel. Using native ssh: {err}"
+            );
             return native(args);
         }
     };
     let socket = dir.path().join("mux");
-    eprintln!("[cc-remote-clip] 本次 ssh 已接入。登录后自行运行 claude，按 Ctrl+V 粘贴图片。");
+    eprintln!(
+        "[cc-remote-clip] Image paste enabled for this SSH session. After login, run claude and press Ctrl+V to paste an image."
+    );
     let mut cmd = Command::new(SSH);
     cmd.args(["-M", "-o", "ControlPersist=no", "-S"])
         .arg(&socket)

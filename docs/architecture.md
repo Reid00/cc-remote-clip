@@ -4,9 +4,9 @@ English · [简体中文](architecture.zh-CN.md) · [Project home](../README.md)
 
 ## Local setup
 
-Only the Mac needs the binary. On first start, `serve` installs the integration for interactive zsh, bash, and fish shells. It holds startup and readiness locks in `~/.local/share/cc-remote-clip/`. The wrapper activates only while the service holds the readiness lock; a stale file does not count, and the kernel releases the lock when the process exits. The short-lived SSH session sockets live separately under `/tmp` so their paths stay short. A new login can recreate that directory without affecting service discovery.
+Only the Mac needs the binary. Running `cc-remote-clip start` (or `cc-remote-clip` with no arguments) starts a detached worker and returns after it signals readiness. On first start it installs the integration for interactive zsh, bash, and fish shells. It holds startup and readiness locks in `~/.local/share/cc-remote-clip/`. The wrapper activates only while the service holds the readiness lock; a stale file does not count, and the kernel releases the lock when the process exits. The short-lived SSH session sockets live separately under `/tmp` so their paths stay short. A new login can recreate that directory without affecting service discovery.
 
-The service does not open a TCP port, listen for global keystrokes, or poll the clipboard. The remote host needs neither this tool nor X11, `xclip`, or another clipboard adapter.
+`cc-remote-clip status` reports whether the service readiness lock is held and exits unsuccessfully when it is not. `cc-remote-clip stop` contacts a Unix socket in the private state directory; the worker releases its locks before confirming shutdown. The stop socket carries no clipboard data. The service does not open a TCP port, listen for global keystrokes, or poll the clipboard. The remote host needs neither this tool nor X11, `xclip`, or another clipboard adapter.
 
 **The shell integration does not replace OpenSSH.** On startup, the shell defines an `ssh` function that passes each argument unchanged to the binary's internal `ssh-wrapper` command. `scp`, `sftp`, and an explicit `/usr/bin/ssh` bypass the function. No Ghostty `GHOSTTY_SURFACE_ID`, AppleScript, menu shortcut, or terminal setting is required. Only new shells load the integration; it does not take over running programs or existing SSH sessions.
 
@@ -29,15 +29,15 @@ In these interactive Ghostty shells, if `ssh` would otherwise resolve to system 
 - The remote temporary file is private (`0600`, in a `0700` directory) and normally removed after about 120 seconds. A crash or forced termination can leave it behind; cleanup does not delete Claude history. Use trusted hosts only. If the transfer times out (30 seconds), the target changes, or no second channel is available, no path is pasted. Failure of the helper does not deliberately close the interactive login.
 - Remote commands, forwarding-only connections, and custom SSH multiplexing retain their native behavior. Use `/usr/bin/ssh` to bypass the wrapper explicitly. Stopping the service leaves new logins untouched; existing sessions lose image paste but do not need to disconnect.
 - The Mac can verify only the SSH connection it started, not an SSH login or container entered later on the remote host. Use `ssh -J jump final` to reach the intended target rather than logging in twice. The tool cannot intercept `Ctrl+V` if the terminal does not send it to the application.
-- `serve` does not configure automatic startup at boot. Upgrades migrate only recognized integration files, not custom Ghostty configuration. `uninstall-hooks` removes the shell integration. `doctor [host-alias]` checks the local readiness lock, shell integration, session socket count, and optionally the effective SSH configuration, without reading the clipboard or connecting to the host.
+- Starting the service does not configure automatic startup at boot or login. Setup manages its own shell hooks; it does not modify SSH configuration, Ghostty preferences, or macOS Quick Actions. `uninstall-hooks` removes the shell integration. `doctor [host-alias]` checks the local readiness lock, shell integration, session socket count, and optionally the effective SSH configuration, without reading the clipboard or connecting to the host.
 
 ## Source map
 
 | Location | Responsibility |
 | --- | --- |
-| [`src/setup.rs`](../src/setup.rs), [`shell/`](../shell/) | Install and roll back the shell integration; migrate recognized files from older versions. |
+| [`src/setup.rs`](../src/setup.rs), [`hooks/`](../src/setup/hooks/) | Install and remove the shell hooks for interactive zsh, bash, and fish. |
 | [`src/main.rs`](../src/main.rs), [`src/wrapper.rs`](../src/wrapper.rs) | Preserve `argv`, select eligible logins, fall back to native SSH, and bind the private socket to the OpenSSH child. |
 | [`src/session.rs`](../src/session.rs), [`src/input.rs`](../src/input.rs) | Handle the PTY, signals, window resizing, key recognition, and bracketed paste. |
 | [`src/relay.rs`](../src/relay.rs), [`src/clipboard.rs`](../src/clipboard.rs) | Verify the target, read the clipboard, then recheck and deliver to the same session. |
 | [`src/service.rs`](../src/service.rs) | Check service readiness, verify the authenticated master connection, and upload over a second SSH channel. |
-| [`tests/loopback.py`](../tests/loopback.py) | Exercise synthetic keystrokes against an isolated OpenSSH server and the Claude UI. Check that the attachment reaches the intended session, the message is not sent, and the temporary file is removed. This does not replace testing a physical keypress in a particular terminal. |
+| [`tests/loopback.py`](../tests/loopback.py) | Run `python3 -I tests/loopback.py --wrapper` to test ordinary SSH logins against an isolated OpenSSH server and the Claude UI. With no flag, the script tests the explicit `cc-remote-clip HOST` launcher instead. Both use synthetic keystrokes, not a physical keyboard. |

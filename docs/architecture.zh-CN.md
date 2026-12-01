@@ -4,7 +4,7 @@
 
 ## 部署与初始化
 
-Mac 上只需一个二进制。`serve` 在本用户的 `~/.local/share/cc-remote-clip/` 下持有启动锁和就绪锁，并在首次启动时为交互 zsh、bash、fish 安装 shell 接入。本机不开放 TCP 端口；远端不运行本工具，也不用装 X11、`xclip` 或其他剪贴板适配器。只有内核就绪锁确实被持有时，包装层才启用；单纯存在一个旧文件不是服务在线。进程退出会自动释放锁。`/tmp` 只用于短路径的 SSH 会话 socket，新登录可重建目录；清理这些短期文件不影响服务发现。服务不监听全局按键，也不轮询剪贴板。
+Mac 上只需一个二进制。运行 `cc-remote-clip` 或 `cc-remote-clip start` 会启动独立的后台进程，待服务确认就绪后返回终端。服务在本用户的 `~/.local/share/cc-remote-clip/` 下持有启动锁和就绪锁，并在首次启动时为交互 zsh、bash、fish 安装 shell 接入。`cc-remote-clip status` 会报告就绪锁是否仍被持有；服务未运行时以失败状态退出。`cc-remote-clip stop` 通过私有状态目录中的 Unix socket 通知服务停止，服务释放锁后才确认退出；该 socket 不传输剪贴板数据。本机不开放 TCP 端口；远端不运行本工具，也不用装 X11、`xclip` 或其他剪贴板适配器。只有内核就绪锁确实被持有时，包装层才启用；单纯存在一个旧文件不是服务在线。进程退出会自动释放锁。`/tmp` 只用于短路径的 SSH 会话 socket，新登录可重建目录；清理这些短期文件不影响服务发现。服务不监听全局按键，也不轮询剪贴板。
 
 **shell 接入 ≠ 替换 SSH。** shell 启动时定义的 `ssh` 函数保留所有参数边界，调用本机二进制的内部入口 `ssh-wrapper`；`scp`、`sftp` 和显式 `/usr/bin/ssh` 不经过这个函数。接入不需要 Ghostty 的 `GHOSTTY_SURFACE_ID`、AppleScript、菜单快捷键或终端模拟器设置。新 shell 才会加载；已运行的程序或已连接的 SSH 不会被接管。
 
@@ -25,15 +25,15 @@ Mac 上只需一个二进制。`serve` 在本用户的 `~/.local/share/cc-remote
 - 图片落到目标机私有临时文件（文件 `0600`，目录 `0700`）。通常约 120 秒后清理，远端强杀或崩溃可能残留；不删除 Claude 的历史。只在你信任的主机上使用。传输超时（30 秒）、目标变化、通道不足时不插入路径，辅助客户端失败不会有意关闭交互登录。
 - 原生远端命令、端口转发专用请求及自定义 SSH 复用设置有自己的语义，优先保留，不偷偷改写。如果只想绕过包装，可直接执行 `/usr/bin/ssh`。服务关闭后新登录完全透传；活动会话停止提供图片粘贴而不必退出 SSH。
 - 本机只能验证本机发起的 SSH 连接，不能识别远端再套一层 SSH 或容器，也不能让未向程序发送 `Ctrl+V` 的终端产生这个键。使用 `ssh -J jump final` 直达最终目标，而不是先登录跳板再手工登录最终主机。
-- `serve` 不意味着自动开机启动。升级时仅迁移可识别的旧接入；不修改用户手写的 Ghostty 配置。`uninstall-hooks` 提供可逆操作，`doctor [主机别名]` 检查本机就绪锁、shell 接入标记、会话 socket 数和可选的 SSH 有效配置，不读图或连接远端。
+- 启动服务不会设置开机或登录自启。只管理本工具的 shell 接入，不修改 SSH 配置、Ghostty 偏好设置或 macOS 快速操作。`uninstall-hooks` 提供可逆操作，`doctor [主机别名]` 检查本机就绪锁、shell 接入标记、会话 socket 数和可选的 SSH 有效配置，不读图或连接远端。
 
 ## 源码地图
 
 | 位置 | 职责 |
 | --- | --- |
-| [`src/setup.rs`](../src/setup.rs)、[`shell/`](../shell/) | 安装/回滚交互 shell 接入，安全迁移旧版文件。 |
+| [`src/setup.rs`](../src/setup.rs)、[`hooks/`](../src/setup/hooks/) | 为交互式 zsh、bash 和 fish 安装或移除 shell 接入脚本。 |
 | [`src/main.rs`](../src/main.rs)、[`src/wrapper.rs`](../src/wrapper.rs) | 保留原始 `argv` 的内部入口、选取适用登录、原生回退、绑定独立 socket 和 OpenSSH 子进程。 |
 | [`src/session.rs`](../src/session.rs)、[`src/input.rs`](../src/input.rs) | PTY、信号与窗口、原键识别和 bracketed paste。 |
 | [`src/relay.rs`](../src/relay.rs)、[`src/clipboard.rs`](../src/clipboard.rs) | 核对目标、读取图片、复核并投递到同一次登录。 |
 | [`src/service.rs`](../src/service.rs) | 服务存活探测、已认证 mux 校验、SSH 辅助通道上传。 |
-| [`tests/loopback.py`](../tests/loopback.py) | 通过隔离的真实 OpenSSH 服务与 Claude UI，检验合成按键、附件归属、不自动提交、临时文件清理。它不替代用户在特定终端按实体键的验收。 |
+| [`tests/loopback.py`](../tests/loopback.py) | 运行 `python3 -I tests/loopback.py --wrapper`，通过隔离的 OpenSSH 服务与 Claude UI 验证普通 SSH 登录。不带参数时测试的是显式 `cc-remote-clip HOST` 直连入口。两种测试都使用合成按键，不能替代在实际终端中按键验证。 |

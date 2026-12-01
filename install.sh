@@ -55,4 +55,4 @@ mv -f "$staging" "$dest"
 staging=
 printf 'Installed cc-remote-clip %s (%s) at %s\n' "$tag" "$target" "$dest"
 case ":$PATH:" in *":$bin_dir:"*) ;; *) printf 'Add %s to PATH, or use the absolute path above.\n' "$bin_dir" ;; esac
-printf 'Run cc-remote-clip serve to start the local service.\n'
+printf 'Run cc-remote-clip or cc-remote-clip start to start the background service; use cc-remote-clip status to check it or cc-remote-clip stop to stop it.\n'

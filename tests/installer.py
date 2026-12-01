@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-INSTALL = Path(__file__).resolve().parents[1] / 'scripts' / 'install.sh'
+INSTALL = Path(__file__).resolve().parents[1] / 'install.sh'
 BASE = 'https://github.com/Reid00/cc-remote-clip/releases'
 
 

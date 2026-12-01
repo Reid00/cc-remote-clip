@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag to build and publish (e.g. v0.2.1)
+        description: Existing version tag with install.sh at the repository root
         required: true
         type: string
       publish_crates_io:
@@ -67,7 +67,7 @@ jobs:
             esac
             lipo "dist/cc-remote-clip-$target" -verify_arch "$arch"
           done
-          cp scripts/install.sh dist/install.sh
+          cp install.sh dist/install.sh
           cd dist
           shasum -a 256 cc-remote-clip-* install.sh > SHA256SUMS
           shasum -a 256 -c SHA256SUMS

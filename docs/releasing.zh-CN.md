@@ -20,12 +20,12 @@
    ```
 
 3. [release.yml](../.github/workflows/release.yml) 核对标签与包版本、运行测试、为 Apple Silicon 和 Intel 构建并检查架构，然后创建 GitHub Release（两个独立的 Mach-O 二进制、`SHA256SUMS` 和 `install.sh`）。只有 Release 成功后，`Publish to crates.io` 任务才检出同一提交并运行 `cargo publish --locked --registry crates-io`。触发入口是推送标签，不要提前在 Releases 页面手工创建同名 Release。
-4. 可在 **Actions → macOS release** 查看进度，也可用 `gh run list --workflow release.yml` 或 `gh run view <id> --log-failed`。发布后可以在 Mac 上用 [中文安装说明](../README.zh-CN.md#安装)中的 Cargo 或 curl 命令安装，再用 `cc-remote-clip --version` 验证；不要为了冒烟测试运行 `serve`（它会配置当前 Mac）。
+4. 可在 **Actions → macOS release** 查看进度，也可用 `gh run list --workflow release.yml` 或 `gh run view <id> --log-failed`。发布后可以在 Mac 上用 [中文安装说明](../README.zh-CN.md#安装)中的 Cargo 或 curl 命令安装，再用 `cc-remote-clip --version` 验证；不要为了冒烟测试运行不带参数的 `cc-remote-clip`（它会配置当前 Mac）。
 
 ## 失败重试与本地发布
 
 - **GitHub Release 成功，只有 crates.io 上传失败**：先确认该版本未发布，修复 token 等问题后，在原 Actions 运行中选择 **Re-run failed jobs**，不用重新创建 Release。已发布的 crate 版本不能覆盖，不要重用或移动已发布的标签。
-- **标签已推送，Release 尚未创建**：可修复 `main` 上的工作流，再运行 `gh workflow run release.yml --ref main -f tag=v0.2.1`（替换为目标标签）。默认只重试 GitHub Release；如果标签本身已配置 crates.io 发布且是未上传的新版本，可加 `-f publish_crates_io=true`。旧 `v0.2.1` 的清单禁止发布到 crates.io，应保留原标签。
+- **标签已推送，Release 尚未创建**：可修复 `main` 上的工作流，再运行 `gh workflow run release.yml --ref main -f tag=<tag>`，将 `<tag>` 替换为仓库根目录含有 `install.sh` 的版本标签。默认只重试 GitHub Release；如果标签本身已配置 crates.io 发布且是未上传的新版本，可加 `-f publish_crates_io=true`。
 - **改为本地发布 crate**：在 Mac 上检出同一发布提交，确认工作区干净、该版本尚未上传且没有并发发布任务。执行 `cargo login --registry crates-io` 完成认证，然后运行 `cargo publish --locked --registry crates-io`。
 - **托管 runner 不可用时手工发布二进制**：在受信任的 macOS 构建机上检出同一标签，安装 `aarch64-apple-darwin` 和 `x86_64-apple-darwin` 两个 Rust targets，按工作流里的 build/`shasum` 步骤生成 `dist/`。检查 `lipo -archs`、校验和和原生架构 `--version` 后，执行 `gh release create <tag> dist/* --verify-tag --generate-notes`。这不会触发上述 crate 发布任务。若 Release 已存在，不要覆盖或替换已发布文件。
 

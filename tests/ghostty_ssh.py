@@ -59,12 +59,12 @@ def smoke(d):
                GHOSTTY_BIN_DIR=str(app/'MacOS'),GHOSTTY_SHELL_FEATURES='ssh-env,ssh-terminfo')
     # Install hooks only in this temporary home. Waiting for a sentinel in a
     # disposable fish process must not accidentally start a second daemon.
-    daemon=sp.Popen([tool,'serve'],env=env,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.PIPE)
+    sp.run([tool],env=env,stdin=sp.DEVNULL,capture_output=True,check=True,timeout=10)
     try:
-        loop.wait_for(lambda: sp.run([tool,'doctor'], env=dict(env, CC_REMOTE_CLIP_SHELL_HOOK='1', TERM_PROGRAM='fixture'),
+        loop.wait_for(lambda: sp.run([tool,'status'], env=env,
                                      stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=2).returncode == 0,
                       'service in disposable HOME')
-        with loop.loopback(d,relay=True) as accept:
+        with loop.loopback(d,interactive_shell=True) as accept:
             # Ghostty may do a terminfo probe/upload before the interactive login.
             # Both use the bounded local server, with a remote policy that rejects
             # preflight commands. Do not let terminfo change the host user's database.
@@ -91,7 +91,7 @@ def smoke(d):
                     except TimeoutError: pass
                     except OSError as e:
                         if 'timed out' not in str(e): raise
-                until(fd,buf,'本次 ssh 已接入'.encode());until(fd,buf,b'remote-fixture>')
+                until(fd,buf,b'[cc-remote-clip] Image paste enabled for this SSH session.');until(fd,buf,b'remote-fixture>')
                 os.write(fd,b'exit\r');until(fd,buf,b'BACK_LOCAL');until(fd,buf,b'fixture-local>')
                 # Fish negotiates the terminal on every return to its prompt. Drain
                 # those queries before/after the final user command as a real TTY would.
@@ -109,7 +109,7 @@ def smoke(d):
                 os.close(fd)
                 if pid:
                     with contextlib.suppress(ChildProcessError,ProcessLookupError): os.kill(pid,signal.SIGKILL);os.waitpid(pid,0)
-    finally: loop.stop_child(daemon)
+    finally: sp.run([tool,'stop'],env=env,capture_output=True,check=True,timeout=10)
     print('OK: stock Ghostty fish function (after first prompt) -> real +ssh -> clipboard-aware OpenSSH login; original shell restored, no clipboard read.')
 
 

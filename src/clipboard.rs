@@ -2,7 +2,7 @@ use anyhow::Result;
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn read_image() -> Result<Option<Vec<u8>>> {
-    anyhow::bail!("本机图片剪贴板目前只支持 macOS")
+    anyhow::bail!("reading images from the local clipboard is currently supported only on macOS")
 }
 
 #[cfg(target_os = "macos")]
@@ -13,7 +13,7 @@ pub(crate) fn read_image() -> Result<Option<Vec<u8>>> {
         let image = mac::from_board(&board)?;
         anyhow::ensure!(
             board.changeCount() == generation,
-            "取图期间剪贴板已变化，请重新粘贴"
+            "the clipboard changed while reading the image; paste again"
         );
         Ok(image)
     })
@@ -33,12 +33,16 @@ mod mac {
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
     fn to_png(data: &NSData) -> Result<Vec<u8>> {
-        ensure!(data.len() <= MAX_BYTES, "图片超过 32 MiB，请先缩小");
-        let bitmap = NSBitmapImageRep::imageRepWithData(data).context("无法解码剪贴板中的图片")?;
+        ensure!(
+            data.len() <= MAX_BYTES,
+            "the image exceeds 32 MiB; reduce its size before pasting"
+        );
+        let bitmap = NSBitmapImageRep::imageRepWithData(data)
+            .context("could not decode the image on the clipboard")?;
         let (w, h) = (bitmap.pixelsWide(), bitmap.pixelsHigh());
         ensure!(
             w > 0 && h > 0 && w.saturating_mul(h) <= 40_000_000,
-            "图片尺寸异常或超过 4000 万像素"
+            "the image has invalid dimensions or more than 40 million pixels"
         );
         // Pasteboard data and our own file snapshot are immutable while inspected.
         if unsafe { data.as_bytes_unchecked() }.starts_with(PNG) {
@@ -51,8 +55,11 @@ mod mac {
                 &NSDictionary::new(),
             )
         }
-        .context("转换 PNG 失败")?;
-        ensure!(png.len() <= MAX_BYTES, "转换后的 PNG 超过 32 MiB，请先缩小");
+        .context("could not convert the image to PNG")?;
+        ensure!(
+            png.len() <= MAX_BYTES,
+            "the converted PNG exceeds 32 MiB; reduce the image size before pasting"
+        );
         Ok(png.to_vec())
     }
 
@@ -60,7 +67,7 @@ mod mac {
         let Some(url) = NSURL::URLWithString(value).filter(|u| u.isFileURL()) else {
             return Ok(None);
         };
-        let path = url.path().context("无效的本机文件 URL")?.to_string();
+        let path = url.path().context("invalid local file URL")?.to_string();
         let path = Path::new(&path);
         let ext = path
             .extension()
@@ -74,10 +81,12 @@ mod mac {
             return Ok(None);
         }
         // Check before opening: a named pipe with an image suffix must not block paste.
-        let meta = path.metadata().context("无法读取复制的图片文件")?;
+        let meta = path
+            .metadata()
+            .context("could not inspect the copied image file")?;
         ensure!(
             meta.is_file() && meta.len() <= MAX_BYTES as u64,
-            "需要不超过 32 MiB 的普通图片文件"
+            "the image must be a regular file no larger than 32 MiB"
         );
         let mut bytes = Vec::new();
         File::open(path)?

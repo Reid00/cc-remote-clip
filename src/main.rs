@@ -6,6 +6,8 @@ mod session;
 #[cfg(target_os = "macos")]
 mod setup;
 mod ssh;
+#[cfg(target_os = "macos")]
+mod uninstall;
 mod wrapper;
 
 use std::io::{self, IsTerminal, Write};
@@ -14,20 +16,22 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 
-/// 在 Mac 启动图片粘贴服务，在新的交互式终端照常 ssh 登录和运行 Claude Code。
+/// Paste images from your Mac into Claude Code over an interactive SSH connection.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// serve：启动服务并接入 shell；doctor：本机诊断；uninstall-hooks：移除接入
-    #[arg(
-        default_value = "serve",
-        value_name = "serve|doctor|uninstall-hooks|HOST"
-    )]
-    host: String,
-    /// 仅用于 doctor：可选的 SSH 主机别名（只检查配置，不登录）
+    /// Start the background service (start, the default), stop it (stop), or
+    /// check if it is running (status). Use doctor to check the setup,
+    /// uninstall-hooks to remove just the shell integration, or uninstall to
+    /// stop the service, remove its shell integration and uninstall the program.
+    #[arg(value_name = "start|stop|status|doctor|uninstall-hooks|uninstall|HOST")]
+    host: Option<String>,
+    #[arg(long, hide = true, exclusive = true)]
+    service_worker: bool,
+    /// Optional SSH host alias for doctor (checks the configuration without logging in)
     #[arg(value_name = "SSH_HOST")]
     doctor_host: Option<String>,
-    /// 远端工作目录（绝对路径，或相对于远端登录目录）
+    /// Remote working directory (absolute or relative to the remote login directory)
     #[arg(short = 'C', long)]
     cwd: Option<String>,
 }
@@ -46,41 +50,49 @@ fn run() -> Result<ExitCode> {
     let args = Args::parse();
     ensure!(
         cfg!(target_os = "macos"),
-        "请在装有图形桌面的 Mac 上启动此工具，远端不需要安装"
+        "Run this tool on a Mac with a graphical desktop. The remote host does not need it."
     );
+    if args.service_worker {
+        service::worker()?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let host = args.host.as_deref();
     ensure!(
         args.cwd.is_none()
             || !matches!(
-                args.host.as_str(),
-                "serve" | "doctor" | "relay" | "uninstall-hooks"
+                host,
+                None | Some(
+                    "start" | "stop" | "status" | "doctor" | "uninstall-hooks" | "uninstall"
+                )
             ),
-        "服务模式不接受 -C"
+        "-C is only valid when connecting to a host"
     );
     ensure!(
-        args.doctor_host.is_none() || args.host == "doctor",
-        "只有 doctor 接受额外的主机名"
+        args.doctor_host.is_none() || host == Some("doctor"),
+        "Only doctor accepts an additional host name"
     );
-    match args.host.as_str() {
-        "relay" => return relay::run(), // compatibility: manually configured v0.1 window
-        "doctor" => return wrapper::doctor(args.doctor_host.as_deref()),
-        "enabled" => return Ok(ExitCode::FAILURE), // disables left-over v0.1 ssh.conf rules
-        "paste" => anyhow::bail!("旧菜单粘贴入口已停用；请在新终端中照常使用 ssh"),
-        "uninstall-hooks" => {
+    match host {
+        None | Some("start") => service::start()?,
+        Some("stop") => service::stop()?,
+        Some("status") => return service::status(),
+        Some("doctor") => return wrapper::doctor(args.doctor_host.as_deref()),
+        Some("uninstall-hooks") => {
             #[cfg(target_os = "macos")]
             setup::uninstall_hooks()?;
-            return Ok(ExitCode::SUCCESS);
         }
-        "serve" => {
-            service::serve()?;
-            return Ok(ExitCode::SUCCESS);
+        Some("uninstall") => {
+            #[cfg(target_os = "macos")]
+            uninstall::run()?;
         }
-        _ => (),
+        Some(host) => {
+            ensure!(
+                io::stdin().is_terminal() && io::stdout().is_terminal(),
+                "Run this command in an interactive terminal on your Mac"
+            );
+            return connect(host, args.cwd.as_deref(), clipboard::read_image);
+        }
     }
-    ensure!(
-        io::stdin().is_terminal() && io::stdout().is_terminal(),
-        "请在本机交互式终端中运行"
-    );
-    connect(&args.host, args.cwd.as_deref(), clipboard::read_image)
+    Ok(ExitCode::SUCCESS)
 }
 
 fn connect(
@@ -102,11 +114,11 @@ fn connect(
         match result {
             Ok(Some(path)) => input::write_path(writer, &path)?,
             Ok(None) => writer.write_all(original_key)?, // Not an image; retain Claude's binding.
-            Err(error) => eprint!("\r\n[cc-remote-clip] 粘贴失败：{error:#}\r\n"),
+            Err(error) => eprint!("\r\n[cc-remote-clip] Paste failed: {error:#}\r\n"),
         }
         Ok(())
     })
-    .context("SSH 终端会话")
+    .context("SSH terminal session")
 }
 
 fn main() -> ExitCode {

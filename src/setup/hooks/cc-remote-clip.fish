@@ -1,4 +1,4 @@
-# Installed by cc-remote-clip serve. Only wrap interactive system OpenSSH.
+# Installed by cc-remote-clip. Only wrap interactive system OpenSSH.
 # Do not report a hook inherited from a parent shell as installed in this one.
 if status is-interactive; and test -x "$HOME/.local/share/cc-remote-clip/cc-remote-clip"; and not abbr --query ssh
     if functions -q ssh

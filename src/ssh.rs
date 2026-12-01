@@ -55,7 +55,7 @@ impl Remote {
     pub(crate) fn new(host: &str) -> Result<Self> {
         ensure!(
             !host.is_empty() && !host.starts_with('-') && !host.contains(char::is_whitespace),
-            "无效的 SSH 目标"
+            "invalid SSH destination"
         );
         // A short path fits macOS's Unix socket length limit. Only our processes
         // may use this master; the remote dir must also be newly created or fail.
@@ -138,16 +138,16 @@ impl Remote {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .context("无法启动 SSH 上传")?;
+            .context("could not start the SSH upload")?;
         let written = child.stdin.take().unwrap().write_all(png);
         let output = child.wait_with_output()?;
         ensure!(
             output.status.success(),
-            "SSH 上传失败 ({})：{}",
+            "SSH upload failed ({}): {}",
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         );
-        written.context("写入图片数据失败")?;
+        written.context("could not write the image data")?;
         Ok(path)
     }
 }

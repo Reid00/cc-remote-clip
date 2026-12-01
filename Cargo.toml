@@ -1,12 +1,14 @@
 [package]
 name = "cc-remote-clip"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Paste Mac clipboard images into Claude Code over ordinary interactive SSH"
 repository = "https://github.com/Reid00/cc-remote-clip"
 readme = "README.md"
 publish = ["crates-io"]
+# Ship Rust sources and tests; release tooling and Python harnesses stay in Git.
+include = ["/src/**", "/tests/*.rs", "/Cargo.lock", "/LICENSE", "/README.md"]
 
 [dependencies]
 anyhow = "1"
@@ -18,5 +20,5 @@ tempfile = "3.27"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSPasteboard", "NSBitmapImageRep", "NSImageRep"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData", "NSDictionary", "NSString", "NSURL", "NSUserDefaults"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSBitmapImageRep", "NSImageRep"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData", "NSDictionary", "NSString", "NSURL"] }

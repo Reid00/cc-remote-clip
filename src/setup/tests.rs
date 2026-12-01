@@ -234,7 +234,9 @@ fn fish_uses_its_interactive_conf_d_without_shadowing_a_user_function() -> Resul
         .map(|p| p.join("fish"))
         .find(|p| p.is_absolute() && p.is_file())
     else {
-        eprintln!("fish 未安装；跳过进程测试，仍然测试了 conf.d 安装及卸载");
+        eprintln!(
+            "fish is not installed; skipping the shell test. Other tests cover conf.d installation and removal."
+        );
         return Ok(());
     };
     let f = Fixture::new()?;
@@ -273,13 +275,10 @@ fn fish_uses_its_interactive_conf_d_without_shadowing_a_user_function() -> Resul
 }
 
 #[test]
-fn prior_hook_upgrades_without_duplicate_rc_blocks_and_does_not_take_foreign_links() -> Result<()> {
+fn ghostty_backend_setup_is_idempotent_and_preserves_foreign_links() -> Result<()> {
     let f = Fixture::new()?;
-    let dir = f.shells.home.join(SHARE);
-    fs::create_dir_all(&dir)?;
-    fs::write(dir.join("ssh-hook.sh"), HOOK)?; // exact prior release bytes
     assert!(f.install()?);
-    let backend = dir.join("ghostty-bin/ssh");
+    let backend = f.shells.home.join(SHARE).join("ghostty-bin/ssh");
     assert_eq!(fs::read_link(&backend)?, Path::new("../cc-remote-clip"));
     assert!(backend.is_file());
     assert_eq!(fs::read(f.shells.xdg.join(GHOST_FISH_PATH))?, GHOST_FISH);
@@ -342,113 +341,5 @@ fn ghostty_lookup_survives_late_ssh_definition_and_preserves_custom_path() -> Re
         }
         fs::write(rc, old)?;
     }
-    Ok(())
-}
-
-fn legacy(f: &Fixture) -> Result<PathBuf> {
-    let home = &f.shells.home;
-    let ssh = home.join(".ssh");
-    fs::create_dir(&ssh)?;
-    symlink(&f.exe, ssh.join("cc-clip-bin"))?;
-    fs::write(ssh.join("cc-clip.conf"), SSH.replace(OLD_BIN, BIN))?;
-    fs::write(
-        ssh.join("config"),
-        [INCLUDE, b"# changes AFTER v0.1\r\n"].concat(),
-    )?;
-    fs::write(
-        ssh.join(".cc-remote-clip-config.before"),
-        b"# ancient backup\n",
-    )?;
-    let bundle = home.join("Library/Services").join(NAME);
-    let dir = bundle.join("Contents");
-    fs::create_dir_all(&dir)?;
-    fs::write(dir.join("Info.plist"), INFO)?;
-    fs::write(dir.join("document.wflow"), FLOW.replace(OLD_BIN, BIN))?;
-    Ok(bundle)
-}
-
-#[test]
-fn migrate_removes_only_v01_assets_and_their_exact_app_local_shortcut() -> Result<()> {
-    use objc2::AnyThread;
-    use objc2_foundation::{NSDictionary, NSString, NSUserDefaults};
-    let f = Fixture::new()?;
-    let home = &f.shells.home;
-    let domain = format!(
-        "local.cc-remote-clip.test.{}",
-        f._root.path().file_name().unwrap().to_string_lossy()
-    );
-    let name = NSString::from_str(&domain);
-    let prefs = NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&name)).unwrap();
-    let key = NSString::from_str("NSUserKeyEquivalents");
-    let other = NSString::from_str("Unrelated item");
-    let menu = NSString::from_str("CC Remote Image");
-    let saved = NSString::from_str("@b");
-    let chord = NSString::from_str("^v");
-    let map = NSDictionary::from_slices(&[&*other, &*menu], &[&*saved, &*chord]);
-    unsafe { prefs.setObject_forKey(Some(&map), &key) }; // Temporary, unique suite only.
-    assert!(prefs.synchronize());
-    let result = (|| -> Result<()> {
-        assert!(!migrate(home, &f.exe, &domain)); // Exact chord ALONE doesn't establish ownership.
-        assert_eq!(prefs.dictionaryForKey(&key).unwrap().count(), 2);
-        let bundle = legacy(&f)?;
-        assert!(migrate(home, &f.exe, &domain));
-        assert!(!migrate(home, &f.exe, &domain));
-        let map = prefs.dictionaryForKey(&key).unwrap();
-        assert!(map.objectForKey(&menu).is_none());
-        assert_eq!(
-            map.objectForKey(&other).unwrap().downcast_ref::<NSString>(),
-            Some(&*saved)
-        );
-        let ssh = home.join(".ssh");
-        assert_eq!(fs::read(ssh.join("config"))?, b"# changes AFTER v0.1\r\n");
-        assert_eq!(
-            fs::read(ssh.join(".cc-remote-clip-config.before"))?,
-            b"# ancient backup\n"
-        );
-        assert!(!bundle.exists() && !ssh.join("cc-clip.conf").exists());
-        assert!(metadata(&ssh.join("cc-clip-bin"))?.is_none());
-        // Even with an owned bundle, a changed menu chord belongs to the user.
-        let custom = NSDictionary::from_slices(&[&*menu], &[&*saved]);
-        unsafe { prefs.setObject_forKey(Some(&custom), &key) };
-        assert!(prefs.synchronize());
-        assert!(!shortcut(&domain, true)?);
-        assert_eq!(
-            prefs
-                .dictionaryForKey(&key)
-                .unwrap()
-                .objectForKey(&menu)
-                .unwrap()
-                .downcast_ref::<NSString>(),
-            Some(&*saved)
-        );
-        Ok(())
-    })();
-    prefs.removePersistentDomainForName(&name);
-    prefs.synchronize();
-    result
-}
-
-#[test]
-fn migration_leaves_modified_workflows_ssh_includes_and_dependencies() -> Result<()> {
-    let f = Fixture::new()?;
-    let bundle = legacy(&f)?;
-    fs::write(bundle.join("other"), b"user content")?;
-    let ssh = f.shells.home.join(".ssh");
-    let edited = b"Host mine\n  Include ~/.ssh/cc-clip.conf\n";
-    fs::write(ssh.join("config"), edited)?;
-    assert!(!migrate(
-        &f.shells.home,
-        &f.exe,
-        "local.cc-remote-clip.test.unused"
-    ));
-    assert_eq!(fs::read(ssh.join("config"))?, edited);
-    assert!(ssh.join("cc-clip.conf").is_file());
-    assert_eq!(fs::read_link(ssh.join("cc-clip-bin"))?, f.exe);
-    assert_eq!(fs::read(bundle.join("other"))?, b"user content");
-    fs::write(ssh.join("config"), INCLUDE)?;
-    fs::write(ssh.join("cc-clip.conf"), b"# my integration")?;
-    assert!(retire_ssh(&f.shells.home).is_err());
-    assert_eq!(fs::read(ssh.join("config"))?, INCLUDE);
-    assert_eq!(fs::read(ssh.join("cc-clip.conf"))?, b"# my integration");
     Ok(())
 }

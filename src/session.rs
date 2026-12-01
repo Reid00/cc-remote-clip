@@ -63,7 +63,9 @@ pub(crate) fn run_with_child(
     raw.make_raw();
     tcsetattr(stdin(), OptionalActions::Now, &raw)?;
     let guard = RawMode(original);
-    let mut child = command.spawn().context("无法在本机终端启动子进程")?;
+    let mut child = command
+        .spawn()
+        .context("could not start the child process in the local terminal")?;
     drop(command); // Command otherwise retains slave fds and the relay never sees EOF.
     let pid = child.id();
     let result = relay(master, &mut signals, ready, |pty, key| paste(pty, key, pid));
@@ -126,7 +128,7 @@ fn relay(
                 if sig == SIGWINCH {
                     tcsetwinsize(&master, tcgetwinsize(stdin())?)?;
                 } else {
-                    bail!("收到信号 {sig}，已关闭连接");
+                    bail!("received signal {sig}; connection closed");
                 }
             }
         }
@@ -157,7 +159,7 @@ fn relay(
                 other => other?,
             };
             if n == 0 {
-                bail!("本机终端已关闭");
+                bail!("the local terminal closed");
             }
             if marker.is_some() {
                 master.write_all(&buf[..n])?;

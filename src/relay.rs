@@ -1,62 +1,13 @@
-//! Experimental per-surface input, independent of GUI focus. This mode is not
-//! installed as Ghostty's default command until the physical-key acceptance test.
+//! Verify that an image paste stays on the SSH child and PTY that received the keystroke.
 use anyhow::{Context, Result, ensure};
 use rustix::termios::{LocalModes, tcgetattr, tcgetpgrp};
-use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
 
-use crate::{clipboard, input, service, session};
-
-const ACTIVE: &str = "CC_REMOTE_CLIP_RELAY";
-
-// Shell choice is independent of the remote host and never interpolated into a command.
-fn login_shell(path: PathBuf) -> Result<Command> {
-    ensure!(
-        path.is_absolute() && path.is_file(),
-        "找不到绝对路径的登录 shell"
-    );
-    let name = path.file_name().context("登录 shell 路径无效")?;
-    let mut arg0 = OsString::from("-");
-    arg0.push(name);
-    let mut cmd = Command::new(&path);
-    cmd.arg0(arg0);
-    Ok(cmd)
-}
-fn shell() -> Result<Command> {
-    let path = PathBuf::from(env::var_os("SHELL").context("未设置 SHELL，不替换当前 shell")?);
-    ensure!(
-        path.canonicalize()? != env::current_exe()?.canonicalize()?,
-        "SHELL 不能指向中继本身"
-    );
-    login_shell(path)
-}
-
-pub(crate) fn run() -> Result<ExitCode> {
-    ensure!(
-        io::stdin().is_terminal() && io::stdout().is_terminal(),
-        "请从测试分屏启动 relay"
-    );
-    let mut shell = shell()?;
-    if !service::enabled() || env::var_os(ACTIVE).is_some() {
-        return Err(shell.exec()).context("直接启动登录 shell 失败");
-    }
-    let surface = env::var("GHOSTTY_SURFACE_ID")?;
-    shell.env(ACTIVE, "1");
-    run_shell(
-        shell,
-        &service::location(),
-        &surface,
-        service::enabled,
-        clipboard::read_image,
-        120,
-    )
-}
+use crate::{input, service};
 
 /// Gets the kernel foreground group **on this PTY master**, not the foreground
 /// macOS application. Authentication prompts can have a foreground ssh too;
@@ -78,9 +29,8 @@ fn foreground(master: &File) -> Result<Option<u32>> {
     Ok(service::is_ssh_on_tty(pid, &tty)?.then_some(pid))
 }
 
-// Closing the Ghostty window doesn't necessarily invalidate tcgetpgrp on
-// Darwin. While an upload is synchronous, SIGHUP may still be queued in the
-// relay's signal pipe. Test the *outer* terminal's HUP without consuming input.
+// Closing the outer terminal does not necessarily invalidate tcgetpgrp on Darwin.
+// SIGHUP may still be queued during an upload; check for hangup without consuming input.
 fn pane_open(terminal: &impl std::os::fd::AsFd) -> Result<bool> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let mut fd = [PollFd::new(terminal, PollFlags::IN)]; // Darwin reports PTY hangup with read interest.
@@ -102,20 +52,6 @@ pub(crate) struct Target {
     identity: fs::Metadata,
 }
 impl Target {
-    fn get(master: &File, dir: &Path, surface: &str) -> Result<Option<Self>> {
-        let Some(pid) = foreground(master).context("前台 SSH 检查")? else {
-            return Ok(None);
-        };
-        // Before authentication, there is no verified mux. Preserve the native
-        // key; never read the clipboard for an SSH password/host-key prompt.
-        let (socket, identity) = service::socket_for_surface(dir, pid, Some(surface))
-            .context("复用通道未就绪；原键透传，未读取剪贴板")?;
-        Ok(Some(Self {
-            pid,
-            socket,
-            identity,
-        }))
-    }
     pub(crate) fn for_child(master: &File, pid: u32, socket: &Path) -> Result<Option<Self>> {
         if !socket.exists() || foreground(master)? != Some(pid) {
             return Ok(None);
@@ -128,46 +64,28 @@ impl Target {
         }))
     }
     fn check(&self, master: &File) -> Result<()> {
-        ensure!(pane_open(&rustix::stdio::stdin())?, "原分屏已关闭");
-        ensure!(foreground(master)? == Some(self.pid), "原前台任务已变化");
+        ensure!(
+            pane_open(&rustix::stdio::stdin())?,
+            "the original pane closed"
+        );
+        ensure!(
+            foreground(master)? == Some(self.pid),
+            "the foreground process changed"
+        );
         let now = service::verify_master(&self.socket, self.pid)?;
         ensure!(
             service::same_socket(&self.identity, &now),
-            "原复用连接已变化"
+            "the multiplexed SSH connection changed"
         );
         // The mux check involved another process; inspect the kernel foreground
         // group last, immediately before the consumer can use this result.
         ensure!(
             pane_open(&rustix::stdio::stdin())?
                 && tcgetpgrp(master)?.as_raw_pid() as u32 == self.pid,
-            "原分屏或前台任务已变化"
+            "the original pane or foreground process changed"
         );
         Ok(())
     }
-}
-
-fn run_shell(
-    shell: Command,
-    dir: &Path,
-    surface: &str,
-    enabled: impl Fn() -> bool,
-    image: impl Fn() -> Result<Option<Vec<u8>>>,
-    grace: u8,
-) -> Result<ExitCode> {
-    session::run(shell, None, |master, key| {
-        if !enabled() {
-            return master.write_all(key);
-        }
-        let target = match Target::get(master, dir, surface) {
-            Ok(Some(target)) => target,
-            Ok(None) => return master.write_all(key),
-            Err(err) => {
-                eprint!("\r\n[cc-remote-clip] {err:#}\r\n");
-                return master.write_all(key);
-            }
-        };
-        paste_to(master, key, &target, &enabled, &image, grace)
-    })
 }
 
 pub(crate) fn paste_to(
@@ -179,15 +97,21 @@ pub(crate) fn paste_to(
     grace: u8,
 ) -> io::Result<()> {
     let result = (|| -> Result<Option<String>> {
-        let bytes = image().context("读取图片失败")?;
-        target.check(master).context("上传前复核失败，未上传")?;
-        let Some(bytes) = bytes else { return Ok(None) };
-        ensure!(enabled(), "服务已停止，未上传");
-        let path = service::upload(&target.socket, &bytes, grace).context("SSH 上传未确认")?;
-        ensure!(enabled(), "服务已停止，已上传但未投递");
+        let bytes = image().context("could not read the image")?;
         target
             .check(master)
-            .context("图片已上传，但原任务已变化，未投递")?;
+            .context("could not verify the target before upload; image not uploaded")?;
+        let Some(bytes) = bytes else { return Ok(None) };
+        ensure!(enabled(), "the service stopped; image not uploaded");
+        let path = service::upload(&target.socket, &bytes, grace)
+            .context("could not confirm the SSH upload")?;
+        ensure!(
+            enabled(),
+            "image uploaded, but the service stopped; image path not sent"
+        );
+        target
+            .check(master)
+            .context("image uploaded, but the original target changed; image path not sent")?;
         Ok(Some(path))
     })();
     match result {
@@ -197,7 +121,9 @@ pub(crate) fn paste_to(
             input::write_path(master, &path).map_err(|err| {
                 io::Error::new(
                     err.kind(),
-                    format!("图片已上传，但向原 PTY 写入失败：{err}"),
+                    format!(
+                        "image uploaded, but writing the path to the original PTY failed: {err}"
+                    ),
                 )
             })
         }
@@ -212,27 +138,6 @@ pub(crate) fn paste_to(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn starts_the_original_shell_as_a_login_shell() -> Result<()> {
-        let zsh = login_shell(PathBuf::from("/bin/zsh"))?
-            .args(["-f", "-c", "[[ -o login ]]"])
-            .status()?;
-        assert!(zsh.success());
-        if let Some(fish) = ["/opt/homebrew/bin/fish", "/usr/local/bin/fish"]
-            .into_iter()
-            .map(PathBuf::from)
-            .find(|p| p.is_file())
-        {
-            assert!(
-                login_shell(fish)?
-                    .args(["--no-config", "-c", "status is-login"])
-                    .status()?
-                    .success()
-            );
-        }
-        Ok(())
-    }
-
     #[test]
     fn closed_outer_pane_is_detected_without_consuming_queued_input() -> Result<()> {
         let pty = rustix_openpty::openpty(None, None)?;
@@ -254,39 +159,13 @@ mod tests {
     }
 
     #[test]
-    fn canonical_or_unowned_pty_never_becomes_a_target() -> Result<()> {
+    fn canonical_pty_has_no_foreground_paste_target() -> Result<()> {
         let pty = rustix_openpty::openpty(None, None)?;
         let master = File::from(pty.controller);
         let mut attrs = tcgetattr(&pty.user)?;
         attrs.local_modes.insert(LocalModes::ICANON);
         rustix::termios::tcsetattr(&pty.user, rustix::termios::OptionalActions::Now, &attrs)?;
-        assert!(Target::get(&master, Path::new("/not-a-mux-directory"), "test")?.is_none());
+        assert!(foreground(&master)?.is_none());
         Ok(())
-    }
-
-    #[test]
-    #[ignore = "driven by the isolated relay fixture"]
-    fn fixture_shell() {
-        let mut shell = shell().unwrap();
-        shell.env(ACTIVE, "1");
-        let status = run_shell(
-            shell,
-            Path::new(&env::var_os("CLIP_TEST_SOCKETS").unwrap()),
-            &env::var("GHOSTTY_SURFACE_ID").unwrap(),
-            || true,
-            || {
-                if let Some(log) = env::var_os("CLIP_TEST_READ_LOG") {
-                    fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(log)?
-                        .write_all(b"R")?;
-                }
-                Ok(Some(fs::read(env::var_os("CLIP_TEST_IMAGE").unwrap())?))
-            },
-            4,
-        )
-        .unwrap();
-        assert_eq!(status, ExitCode::SUCCESS);
     }
 }
